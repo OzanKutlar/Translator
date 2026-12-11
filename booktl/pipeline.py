@@ -17,7 +17,7 @@ from rich.markup import escape
 from . import console as con
 from . import activity, arcs, clipaccept, edits, prompts, parsing, qa, qalog, repair, resume, review, segments, storage, style, characters, glossary, termlookup
 from .batchlog import BatchLog
-from . import coordination, consistency
+from . import coordination, consistency, continuity
 from .tracker import ChapterTracker
 from .client import ApiClient, ApiError
 from .cancel import ApiCancelled, CancelToken
@@ -261,7 +261,11 @@ class Pipeline:
         self.tracker = ChapterTracker()
         self.corpus = termlookup.TermCorpus()
         self.coordinator = coordination.Coordinator()
+        self.continuity_store = continuity.ContinuityStore()
         self._commit_lock = threading.RLock()
+        self._ready_replies = {}
+        self._candidate_cache = {}
+        self._buffer_limit = max(2, cfg.concurrency)
         self.auto_dispatch = True
         self.manual_active = False
         self.manual_entries: list[PageEntry] | None = None
@@ -285,6 +289,9 @@ class Pipeline:
             "shared_decisions": 0,
             "consistency_corrections": 0,
             "consistency_conflicts": 0,
+            "paragraph_drift": 0,
+            "buffered_replies": 0,
+            "continuity_hints": 0,
         }
 
     # ------------------------------------------------------------------
@@ -315,6 +322,10 @@ class Pipeline:
         """Reset session tracking and load the new book's Missing/Failed lists."""
         self.tracker.reset()
         self.corpus.clear()
+        self.continuity_store.clear()
+        with self.lock:
+            self._candidate_cache.clear()
+            self._ready_replies.clear()
         with self.lock:
             self._last_accepted_fp = ""
             self._last_accepted_key = None
@@ -384,6 +395,7 @@ class Pipeline:
         with self.lock:
             self.cfg.concurrency = new_val  # validates; raises ConfigError
             self._worker_target = self.cfg.concurrency
+            self._buffer_limit = max(2, self._worker_target)
             self._ensure_workers_locked()
             self.pool.notify()
 
@@ -799,11 +811,17 @@ class Pipeline:
             if info.get('committing'):
                 continue
             self._active.pop(bid, None)
+            buffered = self._ready_replies.pop(bid, None)
+            self._candidate_cache.pop(bid, None)
+            self.continuity_store.discard(info.get('book', self.cfg.book_dir), bid)
             self.coordinator.release(bid)
             token = info.get("token")
             if isinstance(token, CancelToken):
                 token.cancel()
-            self._cancelled_ids.add(bid)
+            if buffered is None:
+                self._cancelled_ids.add(bid)
+            else:
+                self.counters['batches_done'] += 1
             recovered.append((bid, list(info.get("entries", []))))
         return recovered
 
@@ -1066,6 +1084,10 @@ class Pipeline:
         for _ in range(MAX_WORKER_POLLS):
             if self.stop_event.is_set() or self._should_retire(worker_id):
                 return
+            buffered = self._take_ready_reply()
+            if buffered is not None:
+                self._finish_buffered_reply(buffered)
+                continue
             claimed = self._claim_batch()
             if claimed is None:
                 continue
@@ -1076,18 +1098,79 @@ class Pipeline:
                 con.fail(f"Unexpected worker error on batch #{batch_id}: {escape(str(e))}")
         con.warn(f"Worker {worker_id} reached its iteration limit and stopped.")
 
+    def _can_claim_locked(self):
+        if self.stop_event.is_set() or not self._dispatch_enabled_locked():
+            return False
+        if len(self._ready_replies) >= self._buffer_limit:
+            return False
+        if len(self._active) >= self._worker_target + self._buffer_limit:
+            return False
+        return True
+
+    def _take_ready_reply(self):
+        with self.lock:
+            for batch_id in sorted(self._ready_replies):
+                if self.coordinator.has_predecessor(batch_id):
+                    continue
+                data = self._ready_replies.pop(batch_id)
+                info = self._active.get(batch_id)
+                if info is None:
+                    continue
+                info['stage'] = 'validating'
+                return data
+        return None
+
+    def _buffer_reply(self, batch_id, entries, raw_reply, first_seen, timing, token):
+        with self.lock:
+            info = self._active.get(batch_id)
+            if not info or token.is_cancelled or not info.get('coordinated'):
+                return False
+            if not self.coordinator.has_predecessor(batch_id):
+                return False
+            if len(self._ready_replies) >= self._buffer_limit:
+                return False
+            self._ready_replies[batch_id] = (batch_id, entries, raw_reply, first_seen, timing, token)
+            info['stage'] = 'waiting to commit'
+            self.counters['buffered_replies'] += 1
+            self.pool.notify()
+        con.dim(f'Batch #{batch_id}: translation complete · buffered for ordered commit')
+        return True
+
+    def _finish_buffered_reply(self, data):
+        batch_id, entries, raw_reply, first_seen, timing, token = data
+        try:
+            if not token.is_cancelled and not self._is_cancelled(batch_id):
+                self._process_reply(batch_id, entries, raw_reply, first_seen, timing, token)
+        except ApiCancelled:
+            con.dim(f'Batch #{batch_id}: buffered translation cancelled')
+        except Exception as error:
+            self._handle_batch_failure(batch_id, entries, raw_reply, f'Buffered reply failed: {type(error).__name__}: {error}')
+        finally:
+            self._complete_batch(batch_id)
+
+    def _complete_batch(self, batch_id):
+        self.coordinator.release(batch_id)
+        with self.lock:
+            info = self._active.pop(batch_id, None) or {}
+            self._candidate_cache.pop(batch_id, None)
+            self._ready_replies.pop(batch_id, None)
+            self._cancelled_ids.discard(batch_id)
+            self.continuity_store.discard(info.get('book', self.cfg.book_dir), batch_id)
+            self.counters['batches_done'] += 1
+            self.pool.notify()
+
     def _claim_batch(self) -> tuple[int, list[PageEntry], CancelToken] | None:
         """Cut a batch at the CURRENT batch size and register it as in flight, atomically."""
         with self.lock:
             if self.stop_event.is_set():
                 return None
-            if not self._dispatch_enabled_locked():
+            if not self._can_claim_locked():
                 self.pool.wait(WORKER_POLL_SECONDS)
                 return None
             entries = self.pool.take(
                 self.cfg.batch_size,
                 WORKER_POLL_SECONDS,
-                allowed=lambda: self._dispatch_enabled_locked() and not self.stop_event.is_set(),
+                allowed=self._can_claim_locked,
             )
             if not entries:
                 return None
@@ -1095,26 +1178,32 @@ class Pipeline:
             batch_id = self._batch_seq
             token = CancelToken()
             coordinated = self.coordination_enabled() or bool(self.coordinator.snapshot(self.cfg.book_dir))
-            self._active[batch_id] = {'entries': list(entries), 'token': token, 'coordinated': coordinated, 'committing': False}
+            self._active[batch_id] = {'entries': list(entries), 'token': token, 'coordinated': coordinated, 'committing': False, 'book': self.cfg.book_dir, 'stage': 'scouting'}
             if coordinated:
                 self.coordinator.register(batch_id, self.cfg.book_dir, entries)
             self.counters["batches_sent"] += 1
             return batch_id, entries, token
 
     def _process_batch(self, batch_id: int, entries: list[PageEntry], token: CancelToken) -> None:
+        deferred = False
         try:
-            self._run_batch(batch_id, entries, token)
+            deferred = self._run_batch(batch_id, entries, token) is True
         except ApiCancelled:
             con.dim(f'Batch #{batch_id}: cancelled while coordinating; no further work will be applied.')
-        except Exception as e:
-            self._handle_batch_failure(batch_id, entries, "", f"Unexpected {type(e).__name__}: {e}")
+        except Exception as e:  # one bad batch must never kill the worker            self._handle_batch_failure(batch_id, entries, "", f"Unexpected {type(e).__name__}: {e}")
         finally:
-            self.coordinator.release(batch_id)
-            with self.lock:
-                self._active.pop(batch_id, None)
-                self._cancelled_ids.discard(batch_id)
-                self.counters["batches_done"] += 1
-                self.pool.notify()
+            if not deferred:
+                self._complete_batch(batch_id)
+                self._drain_ready_replies()
+
+    def _drain_ready_replies(self):
+        # The worker completing a predecessor can always drain successors.
+        # This prevents a full buffer from starving the commit path.
+        for _ in range(max(2, self._buffer_limit + 1)):
+            data = self._take_ready_reply()
+            if data is None:
+                return
+            self._finish_buffered_reply(data)
 
     def _is_cancelled(self, batch_id: int) -> bool:
         with self.lock:
@@ -1150,13 +1239,26 @@ class Pipeline:
         if self.cfg.dry_run:
             self._log_dry_run(label, entries, messages, sent_note)
             return
-        self._send_translation(batch_id, entries, messages, scout.lookup.first_seen, token, sent_note)
+        with self.lock:
+            if batch_id in self._active:
+                self._active[batch_id]['stage'] = 'translating'
+        return self._send_translation(batch_id, entries, messages, scout.lookup.first_seen, token, sent_note)
 
     def _coordinate_scout(self, batch_id, entries, scout, token):
+        book = self.cfg.book_dir
+        hints, rejected = continuity.parse_hints(scout.reply, entries, batch_id)
+        with self.lock:
+            if token.is_cancelled or batch_id in self._cancelled_ids:
+                raise ApiCancelled('Cancelled before publishing scout observations')
+            self._candidate_cache[batch_id] = tuple(scout.candidates)
+            self.continuity_store.publish(book, batch_id, hints)
+            self.counters['continuity_hints'] += len(hints)
+        if rejected:
+            con.dim(f'Batch #{batch_id}: ignored {rejected} unsupported character observation(s)')
         choices = self.coordinator.publish(batch_id, entries, scout.candidates, scout.lookup.first_seen, token)
         shared = sum(1 for choice in choices.values() if choice.batch and choice.batch != batch_id)
         reserved = sum(1 for choice in choices.values() if choice.batch == batch_id)
-        blocks = [coordination.render(choices)]
+        blocks = [coordination.render(choices), self.continuity_store.context(book, batch_id, entries)]
         try:
             blocks.append(coordination.preceding_context(self.cfg.book_dir, entries))
         except (OSError, ValueError) as error:
@@ -1202,7 +1304,10 @@ class Pipeline:
             con.dim(f"{label}: reply arrived after cancellation and was discarded (pages are already back in the pending pool).")
             return
         timing = f"in {time.monotonic() - started:.0f}s{_tokens_text(usage)}"
+        if self._buffer_reply(batch_id, entries, raw_reply, first_seen, timing, token):
+            return True
         self._process_reply(batch_id, entries, raw_reply, first_seen, timing, token)
+        return False
 
     def _process_reply(self, batch_id: int, entries: list[PageEntry], raw_reply: str,
                        first_seen: dict, timing: str, token: CancelToken | None = None) -> None:
@@ -1228,7 +1333,7 @@ class Pipeline:
             with self._commit_lock:
                 self._begin_commit(batch_id, token)
                 if coordinated:
-                    self._validate_consistency(log, works, reply, choices)
+                    self._validate_consistency(log, works, reply, choices, batch_id)
                 chapters = self._finish_chapters(log, works, extras)
                 numbers = self._save_results(log, chapters, reply, first_seen, timing)
                 self._after_save(log, works, numbers)
@@ -1236,6 +1341,8 @@ class Pipeline:
                 self._reconcile(log, batch_id, entries, chapters, numbers)
                 self._mark_incomplete(log, batch_id, works, numbers, repaired)
                 self._check_term_drift(log, entries, chapters)
+                if coordinated:
+                    self.continuity_store.confirm(self.cfg.book_dir, batch_id, numbers)
             self.coordinator.release(batch_id)
         except ApiCancelled:
             log.head('info', 'Cancelled before commit; no translation was saved')
@@ -1256,11 +1363,16 @@ class Pipeline:
             if info is not None:
                 info['committing'] = True
 
-    def _validate_consistency(self, log, works, reply, choices):
-        report = consistency.reconcile(self.cfg.book_dir, works, reply, choices)
+    def _validate_consistency(self, log, works, reply, choices, batch_id):
+        with self.lock:
+            candidates = self._candidate_cache.get(batch_id, ())
+        report = consistency.reconcile(self.cfg.book_dir, works, reply, choices, candidates)
         with self.lock:
             self.counters['consistency_corrections'] += report.corrected
             self.counters['consistency_conflicts'] += report.rejected
+            self.counters['paragraph_drift'] += report.paragraph_drift
+        if report.paragraph_drift:
+            log.detail(f'{report.paragraph_drift} paragraph-level terminology discrepancy or discrepancies require verification')
         if report.corrected:
             log.detail(f'Corrected {report.corrected} conflicting rendering(s) in aligned paragraphs')
         if report.rejected:
@@ -2055,6 +2167,8 @@ class Pipeline:
                 "pending": len(self.pool),
                 "in_flight": sum(len(info["entries"]) for info in self._active.values()),
                 "in_flight_batches": len(self._active),
+                "waiting_commit": len(self._ready_replies),
+                "reply_buffer_limit": self._buffer_limit,
                 "missing": len(self.pool.missing),
                 "failed": len(self.pool.failed),
                 "incomplete": len(self.pool.incomplete),

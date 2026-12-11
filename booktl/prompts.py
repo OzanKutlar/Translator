@@ -252,8 +252,8 @@ SYSTEM_PROMPT = (
     "  \"characterActions\" : an array of action objects (or empty list)\n"
     "  \"arcEnds\"          : an array of arc/volume ending objects (almost always an empty list)\n"
     "  \"termActions\"      : an array of term action objects (or empty list)\n"
-    "  \"sourceFixes\"      : typos in the Chinese you corrected (see SOURCE ERRORS; usually an empty list)\n"
-    "  \"continuity\"       : author mistakes you kept as written (see SOURCE ERRORS; usually an empty list)\n\n"
+    "  \"sourceFixes\"      : typos in the Chinese you corrected (see SOURCE ERRORS; use [] when none)\n"
+    "  \"continuity\"       : author mistakes you kept as written (see SOURCE ERRORS; use [] when none)\n\n"
 
     "Each chapter object must have exactly these three fields:\n"
     "  \"chapterNo\" : the chapter identifier string  (e.g. \"Chapter 1615\")\n"
@@ -488,7 +488,7 @@ def build_manual_prompt(book_dir: str, pages_text: str, note: str = "") -> str:
 COORDINATED_SCOUT_TURN = (
     'Prepare shared translation decisions for concurrent batches. For THIS reply only, '
     'do not translate the chapters and ignore the normal six-key response format.\n'
-    'Return one JSON object with candidateTerms, candidateCharacters and candidateConventions arrays.\n'
+    'Return one JSON object with candidateTerms, candidateCharacters, candidateConventions and continuityHints arrays.\n'
     'candidateTerms covers up to 40 recurring proper nouns, named abilities, titles, items, factions, '
     'places, ranks, effects and other coined terminology. Include Chinese, ProposedEnglish and Type.\n'
     'candidateCharacters covers up to 30 newly introduced named people. Include Chinese and '
@@ -498,8 +498,18 @@ COORDINATED_SCOUT_TURN = (
     'Copy Chinese directly from the story. Do not invent spellings, characters, titles or aliases. '
     'Exclude established character names and existing locked terms. Omit uncertain proposals. '
     'Do not infer hidden identities, future events or unsupported personal facts.\n'
+    'continuityHints contains at most 20 important, explicitly supported character observations. '
+    'Each object has Chinese, Kind, Value, Evidence and Chapter. Chinese is the exact character name. '
+    'Kind must be pronoun, voice, address, relationship or alias. Value is a brief English description. '
+    'Evidence must be an exact continuous Chinese quotation from the chapter containing the name. '
+    'Chapter is its numeric chapter number. Include established characters when new evidence is present. '
+    'Use pronoun only for explicit gender or pronoun evidence. Use voice for characteristic speech, '
+    'address for recurring forms of address, relationship for explicit relationships and alias only '
+    'for explicitly identified alternate names. Never guess a gender, identity or relationship. '
+    'Do not use later revelations to identify somebody earlier in the story. '
+    'If the evidence is ambiguous, leave the observation out.\n'
     'Example: {"candidateTerms":[{"Chinese":"血魔印","ProposedEnglish":"Blood Demon Seal","Type":"item"}],'
-    '"candidateCharacters":[{"Chinese":"艾琳","ProposedEnglish":"Irene"}],"candidateConventions":[]}\n'
+    '"candidateCharacters":[{"Chinese":"艾琳","ProposedEnglish":"Irene"}],"candidateConventions":[],"continuityHints":[]}\n'
     'Empty arrays are valid. Return only JSON. A subsequent message will supply the final decisions '
     'and ask for the complete translation.'
 )

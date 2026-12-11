@@ -236,6 +236,9 @@ def print_status(ctx: ReplContext) -> None:
     counters = s.get('counters', {})
     table.add_row('Shared decisions', str(counters.get('shared_decisions', 0)))
     table.add_row('Consistency corrections', str(counters.get('consistency_corrections', 0)))
+    table.add_row('Paragraph drift', str(counters.get('paragraph_drift', 0)))
+    table.add_row('Character evidence', str(counters.get('continuity_hints', 0)))
+    table.add_row('Waiting to commit', f"{s.get('waiting_commit', 0)}/{s.get('reply_buffer_limit', 0)}")
     table.add_row("Paragraph Repair", "[green]ON[/green]" if s.get("repair") else "[yellow]OFF[/yellow]")
     if s.get("reviewer"):
         scope = "every chapter" if s.get("review_all") else "flagged chapters"
@@ -850,7 +853,8 @@ def cmd_coordination(ctx: ReplContext, args: list[str]) -> None:
         con.info('Coordination on standby. It activates with concurrency above 1 and lookup on, outside dry runs.')
         return
     rows = ctx.pipeline.coordination_view()
-    con.info(f'Coordination active · {len(rows)} registered batch(es)')
+    counts = ctx.pipeline.queue_counts()
+    con.info(f"Coordination active · {len(rows)} registered batch(es) · {counts.get('waiting_commit', 0)}/{counts.get('reply_buffer_limit', 0)} buffered replies")
     for batch, published, choices in rows:
         provisional = [item for item in choices if item.batch]
         state = 'published' if published else 'scouting'

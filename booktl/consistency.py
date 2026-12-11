@@ -7,13 +7,17 @@ from . import coordination, glossary
 
 MAX_CORRECTIONS = 100
 MAX_EXAMPLES = 5
+MAX_PARAGRAPH_FINDINGS = 30
+MAX_ALTERNATIVES = 100
 
 
 @dataclass
 class Report:
     corrected: int = 0
     rejected: int = 0
+    paragraph_drift: int = 0
     warnings: list = field(default_factory=list)
+    findings: list = field(default_factory=list)
 
     def warn(self, message):
         if len(self.warnings) < MAX_EXAMPLES:
@@ -140,20 +144,65 @@ def _filter(actions, expected, works, source, report, character=False):
     return accepted
 
 
-def reconcile(book, works, reply, provisional):
+def _alternatives(candidates, expected):
+    result = {}
+    for item in (candidates or [])[:MAX_ALTERNATIVES]:
+        if not isinstance(item, dict):
+            continue
+        zh = glossary.usable_key(item.get('Chinese'))
+        en = item.get('ProposedEnglish')
+        choice = expected.get(zh)
+        if not choice or not isinstance(en, str):
+            continue
+        en = en.strip()
+        if en and en != choice.english and len(en) <= 120:
+            result.setdefault(zh, set()).add(en)
+    return result
+
+
+def _single_alternative(works, expected, alternatives, report):
+    for key, options in alternatives.items():
+        if len(options) != 1:
+            continue
+        choice = expected[key]
+        old = next(iter(options))
+        if choice.kind in ('character', 'convention'):
+            continue
+        if len(old.split()) < 2 or len(choice.english.split()) < 2:
+            continue
+        _correct(works, key, old, choice.english, expected, report)
+
+
+def _inspect_paragraphs(work, expected, report):
+    if work.parts is None or not work.parsed.marked:
+        return
+    source = work.zh
+    applicable = coordination.relevant(expected, '\n'.join(source), limit=0)
+    for marker, english in work.parsed.paragraphs.items():
+        if marker <= 0 or marker >= len(source) or not english:
+            continue
+        matched = coordination.relevant(applicable, source[marker], limit=0)
+        folded = english.casefold()
+        for key, choice in matched.items():
+            if choice.kind in ('character', 'convention'):
+                continue
+            if choice.english.casefold() in folded:
+                continue
+            report.paragraph_drift += 1
+            if len(report.findings) < MAX_PARAGRAPH_FINDINGS:
+                report.findings.append((work.chapter, marker, key, choice.english))
+
+
+def reconcile(book, works, reply, provisional, candidates=None):
     report = Report()
     expected = dict(provisional or {})
     expected.update(coordination.permanent(book))
     source = '\n'.join('\n'.join(w.zh) for w in works if w.parts is not None)
     reply.term_actions = _filter(reply.term_actions, expected, works, source, report)
     reply.character_actions = _filter(reply.character_actions, expected, works, source, report, True)
+    _single_alternative(works, expected, _alternatives(candidates, expected), report)
     for work in works:
-        if work.parts is None:
-            continue
-        found = coordination.relevant(expected, '\n'.join(work.zh), limit=0)
-        folded = work.text.casefold()
-        for key, choice in found.items():
-            if choice.kind == 'character' or choice.english.casefold() in folded:
-                continue
-            report.warn(f'{work.chapter_no}: check {key} → {choice.english}')
+        _inspect_paragraphs(work, expected, report)
+    for chapter, marker, key, english in report.findings[:MAX_EXAMPLES]:
+        report.warn(f'Chapter {chapter} ⟦{marker}⟧: verify {key} → {english}')
     return report

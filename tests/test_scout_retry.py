@@ -55,6 +55,10 @@ class ScoutRetryTests(unittest.TestCase):
         cfg = Config()
         cfg.model = "test-model"
         cfg.term_lookup = lookup
+        # This fixture deliberately returns only one of six source paragraphs.
+        # Scout tests count scout and translation calls. Paragraph repair has
+        # its own independent suite and must not consume these scripted replies.
+        cfg.repair = False
         cfg.set_book(self.book, "Test Book")
         client = ScriptedClient(steps)
         pipeline = Pipeline(cfg, client)

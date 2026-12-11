@@ -146,7 +146,21 @@ Translation calls retain their scout conversation prefix. A short excerpt from t
 
 Before saving, competing registrations are checked against the coordinated decisions and current book data. An unambiguous competing rendering can be corrected locally in its matching marked paragraph. Ambiguous cases are reported and left for review. The optional reviewer remains available.
 
-Completed batches commit in dispatch order. A worker may wait for an earlier batch before saving. Failed and cancelled batches release their position. No additional model call is required for routine coordination. The expanded scout can consume more tokens.
+Completed batches commit in dispatch order. An early result can enter a bounded in-memory buffer, allowing its worker to begin another batch. The buffer normally holds up to the configured concurrency, with a minimum capacity of two replies. When the buffer is full, workers apply backpressure until earlier requests finish. Failed and cancelled batches release their position.
+
+### Character continuity
+
+The coordinated scout may report observations about pronouns, recurring speech, forms of address, relationships and aliases. Observations require a chapter number and an exact quotation containing the character's Chinese name. Only observations from strictly earlier chapters are supplied to another batch. Observations are advisory and remain in memory for the current book session. They do not independently alter character files or establish aliases. Quotation matching verifies that the cited text exists. The meaning of a model's interpretation may still require review.
+
+### Paragraph-level terminology checks
+
+After a translation returns, the coordinator compares proposed registrations and scout alternatives against applicable established renderings. An exact competing phrase may be corrected when it occurs unambiguously in an aligned paragraph containing the source term. The checker avoids broad replacements, ambiguous repeated occurrences and unrelated paragraphs. Unresolved differences are reported with chapter and paragraph identifiers. A report is a lead for inspection because legitimate paraphrases can also trigger it.
+
+### Performance and diagnostics
+
+No additional model call is required for routine coordination. The expanded scout can consume more tokens. `status` shows shared decisions, character evidence, local corrections, paragraph discrepancies and completed replies waiting to commit. `coordination list` shows the active provisional decisions.
+
+For a new endpoint, begin with `batch 5` and `concurrency 2`. Increase concurrency after checking that the endpoint accepts simultaneous requests and the chapter output remains complete. A large batch combined with high concurrency can increase endpoint load, token consumption and memory use.
 
 - `coordination on` enables shared decisions.
 - `coordination off` restores independent translation decisions.

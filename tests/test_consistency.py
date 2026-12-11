@@ -66,6 +66,39 @@ class ConsistencyTests(unittest.TestCase):
         consistency.reconcile(self.book, [work], self.reply(), self.choices)
         self.assertEqual(work.notes, [note])
 
+    def test_scout_alternative_corrected_without_registration(self):
+        work = self.work()
+        reply = parsing.ParsedReply(chapters=[])
+        candidates = [{'Chinese': '血魔印', 'ProposedEnglish': 'Blood Fiend Mark', 'Type': 'item'}]
+        report = consistency.reconcile(self.book, [work], reply, self.choices, candidates)
+        self.assertEqual(report.corrected, 1)
+        self.assertIn('Blood Demon Seal', work.text)
+
+    def test_missing_rendering_reported_by_paragraph(self):
+        work = self.work(en='He released the mysterious artifact.')
+        reply = parsing.ParsedReply(chapters=[])
+        report = consistency.reconcile(self.book, [work], reply, self.choices)
+        self.assertEqual(report.paragraph_drift, 1)
+        self.assertEqual(report.findings[0], (2, 1, '血魔印', 'Blood Demon Seal'))
+
+    def test_correct_rendering_has_no_paragraph_drift(self):
+        work = self.work(en='He released the Blood Demon Seal.')
+        reply = parsing.ParsedReply(chapters=[])
+        report = consistency.reconcile(self.book, [work], reply, self.choices)
+        self.assertEqual(report.paragraph_drift, 0)
+
+    def test_ambiguous_alternatives_are_not_guessed(self):
+        work = self.work()
+        before = work.text
+        reply = parsing.ParsedReply(chapters=[])
+        candidates = [
+            {'Chinese': '血魔印', 'ProposedEnglish': 'Blood Fiend Mark'},
+            {'Chinese': '血魔印', 'ProposedEnglish': 'Demonic Blood Imprint'},
+        ]
+        report = consistency.reconcile(self.book, [work], reply, self.choices, candidates)
+        self.assertEqual(report.corrected, 0)
+        self.assertEqual(work.text, before)
+
     def test_unsupported_registration_is_rejected(self):
         work = self.work()
         reply = self.reply('不存在的术语', 'Invented Term')

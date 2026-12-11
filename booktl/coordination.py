@@ -146,6 +146,11 @@ class Coordinator:
         with self._condition:
             return batch in self._slots
 
+    def has_predecessor(self, batch):
+        with self._condition:
+            slot = self._slots.get(batch)
+            return bool(slot and self._earlier(batch, slot.book))
+
     def _earlier(self, batch, book):
         return [self._slots[k] for k in sorted(self._slots)
                 if k < batch and self._slots[k].book == book]
@@ -177,18 +182,25 @@ class Coordinator:
                     if key in text:
                         inherited.setdefault(key, choice)
             slot.historical = history
+            # An unresolved historical rendering must never be published as a
+            # fresh proposal merely because a later scout suggested one.
+            for other in earlier:
+                for key in other.historical:
+                    if key in text:
+                        slot.historical.add(key)
             slot.choices = dict(inherited)
             for key, choice in own.items():
-                if key not in history:
+                if key not in slot.historical:
                     slot.choices.setdefault(key, choice)
             slot.published = True
             self._condition.notify_all()
             self._wait(batch, token, lambda old: not any(
                 any(key in text for key in s.historical) for s in old))
             choices = dict(slot.choices)
+            unresolved = set(slot.historical)
             book = slot.book
         established = permanent(book)
-        for key in history:
+        for key in unresolved:
             if key not in established:
                 choices.pop(key, None)
         choices.update(established)
@@ -197,6 +209,7 @@ class Coordinator:
             if token.is_cancelled or batch not in self._slots:
                 raise ApiCancelled('Coordination cancelled')
             self._slots[batch].choices = dict(selected)
+            self._slots[batch].historical.difference_update(established)
             self._condition.notify_all()
         return selected
 
