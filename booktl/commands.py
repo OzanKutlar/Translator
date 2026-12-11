@@ -85,6 +85,7 @@ HELP_ROWS = (
     ("style init", "Create a Style.md template. It sends nothing until you write outside its comments."),
     ("style check <chapters>", "Run the style check over saved chapters, e.g. style check 1200-1250. Reports only."),
     ("lookup <on|off>", "Toggle the prior-usage term lookup: a short scout call before each batch so new terms reuse earlier renderings."),
+    ('coordination <on|off|status|list>', 'Share provisional terminology and character names across concurrent translations.'),
     ("repair <on|off>", "Toggle paragraph repair: paragraphs a reply left out are asked for again (at most 2 rounds) before the chapter is saved."),
     ("reviewer [id|off]", "Pick the reviewer model (same endpoint), set it by id, or turn it off. The reviewer checks each batch and fixes problems with search/replace edits."),
     ("review <chapters>", "Review chapters now, e.g. review 120-125; runs in the background."),
@@ -230,6 +231,11 @@ def print_status(ctx: ReplContext) -> None:
     table.add_row("JSON Mode", s["json_mode"])
     table.add_row("Auto Dispatch", "[green]ON[/green]" if s["auto_dispatch"] else "[yellow]PAUSED[/yellow]")
     table.add_row("Term Lookup", "[green]ON[/green]" if s.get("term_lookup") else "[yellow]OFF[/yellow]")
+    state = '[green]ACTIVE[/green]' if s.get('coordination_active') else ('[yellow]STANDBY[/yellow]' if s.get('coordination') else 'OFF')
+    table.add_row('Coordination', state)
+    counters = s.get('counters', {})
+    table.add_row('Shared decisions', str(counters.get('shared_decisions', 0)))
+    table.add_row('Consistency corrections', str(counters.get('consistency_corrections', 0)))
     table.add_row("Paragraph Repair", "[green]ON[/green]" if s.get("repair") else "[yellow]OFF[/yellow]")
     if s.get("reviewer"):
         scope = "every chapter" if s.get("review_all") else "flagged chapters"
@@ -368,7 +374,11 @@ def cmd_concurrency(ctx: ReplContext, args: list[str]) -> None:
 
 
 def _switch_book(ctx: ReplContext, bpath: str, bname: str) -> None:
-    ctx.cfg.set_book(bpath, bname)
+    with ctx.pipeline.lock:
+        if not ctx.pipeline.can_switch_book():
+            con.warn('Finish pending translations, manual sessions and reviews before switching books. This prevents cross-book writes.')
+            return
+        ctx.cfg.set_book(bpath, bname)
     ctx.pipeline.on_book_changed()
     con.ok(f"Switched target novel to [bold green]{escape(bname)}[/bold green]")
     pending = ctx.pipeline.queue_counts()["pending"]
@@ -821,6 +831,35 @@ def _terms_rename(ctx: ReplContext, args: list[str]) -> None:
     _print_rename_result(result)
 
 
+def cmd_coordination(ctx: ReplContext, args: list[str]) -> None:
+    mode = args[0].lower() if args else 'status'
+    if mode not in ('on', 'off', 'status', 'list'):
+        con.warn('Usage: coordination <on|off|status|list>')
+        return
+    if mode in ('on', 'off'):
+        with ctx.pipeline.lock:
+            if ctx.pipeline.queue_counts()['in_flight_batches']:
+                con.warn('Let active batches finish before changing coordination mode.')
+                return
+            ctx.cfg.coordination = mode == 'on'
+        con.ok(f'Coordination {mode}.')
+    if not ctx.cfg.coordination:
+        con.info('Coordination disabled.')
+        return
+    if not ctx.pipeline.coordination_enabled():
+        con.info('Coordination on standby. It activates with concurrency above 1 and lookup on, outside dry runs.')
+        return
+    rows = ctx.pipeline.coordination_view()
+    con.info(f'Coordination active · {len(rows)} registered batch(es)')
+    for batch, published, choices in rows:
+        provisional = [item for item in choices if item.batch]
+        state = 'published' if published else 'scouting'
+        con.dim(f'Batch #{batch}: {state} · {len(provisional)} provisional decisions')
+        if mode == 'list':
+            for item in provisional:
+                con.dim(escape(f'  {item.chinese} → {item.english} ({item.kind}, batch #{item.batch})'))
+
+
 def cmd_lookup(ctx: ReplContext, args: list[str]) -> None:
     """lookup on|off -> toggle the term-scout call and prior-usage lookup before each batch."""
     if not args or args[0].lower() not in ("on", "off"):
@@ -1141,6 +1180,7 @@ HANDLERS = {
     "terms": cmd_terms,
     "term": cmd_term,
     "lookup": cmd_lookup,
+    "coordination": cmd_coordination,
     "repair": cmd_repair,
     "qa": cmd_qa,
     "reviewer": cmd_reviewer,

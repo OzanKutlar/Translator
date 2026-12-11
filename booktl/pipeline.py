@@ -17,6 +17,7 @@ from rich.markup import escape
 from . import console as con
 from . import activity, arcs, clipaccept, edits, prompts, parsing, qa, qalog, repair, resume, review, segments, storage, style, characters, glossary, termlookup
 from .batchlog import BatchLog
+from . import coordination, consistency
 from .tracker import ChapterTracker
 from .client import ApiClient, ApiError
 from .cancel import ApiCancelled, CancelToken
@@ -215,6 +216,8 @@ class ScoutOutcome:
     lookup: termlookup.LookupResult = field(default_factory=termlookup.LookupResult)
     messages: list = field(default_factory=list)
     reply: str = ""
+    candidates: list = field(default_factory=list)
+    shared_context: str = ""
     ran: bool = False   # True when a term query was actually sent and answered
 
     @property
@@ -257,6 +260,8 @@ class Pipeline:
         self._backlog_full = False
         self.tracker = ChapterTracker()
         self.corpus = termlookup.TermCorpus()
+        self.coordinator = coordination.Coordinator()
+        self._commit_lock = threading.RLock()
         self.auto_dispatch = True
         self.manual_active = False
         self.manual_entries: list[PageEntry] | None = None
@@ -276,6 +281,10 @@ class Pipeline:
             "failures": 0,
             "chars_added": 0,
             "tokens": 0,
+            "coordinated_batches": 0,
+            "shared_decisions": 0,
+            "consistency_corrections": 0,
+            "consistency_conflicts": 0,
         }
 
     # ------------------------------------------------------------------
@@ -291,6 +300,16 @@ class Pipeline:
             self.stop_event.clear()
             self._worker_target = self.cfg.concurrency
             self._ensure_workers_locked()
+
+    def coordination_enabled(self) -> bool:
+        return bool(self.cfg.coordination and self.cfg.term_lookup and not self.cfg.dry_run and self.cfg.concurrency > 1)
+
+    def coordination_view(self):
+        return self.coordinator.snapshot(self.cfg.book_dir)
+
+    def can_switch_book(self) -> bool:
+        with self.lock:
+            return not (self._active or self.manual_active or self._review_tokens or len(self.pool))
 
     def on_book_changed(self) -> None:
         """Reset session tracking and load the new book's Missing/Failed lists."""
@@ -776,7 +795,11 @@ class Pipeline:
         """Abort in-flight batches, drop them from the in-flight list and return their pages."""
         recovered = []
         for bid in sorted(self._active):
-            info = self._active.pop(bid)
+            info = self._active[bid]
+            if info.get('committing'):
+                continue
+            self._active.pop(bid, None)
+            self.coordinator.release(bid)
             token = info.get("token")
             if isinstance(token, CancelToken):
                 token.cancel()
@@ -1071,16 +1094,22 @@ class Pipeline:
             self._batch_seq += 1
             batch_id = self._batch_seq
             token = CancelToken()
-            self._active[batch_id] = {"entries": list(entries), "token": token}
+            coordinated = self.coordination_enabled() or bool(self.coordinator.snapshot(self.cfg.book_dir))
+            self._active[batch_id] = {'entries': list(entries), 'token': token, 'coordinated': coordinated, 'committing': False}
+            if coordinated:
+                self.coordinator.register(batch_id, self.cfg.book_dir, entries)
             self.counters["batches_sent"] += 1
             return batch_id, entries, token
 
     def _process_batch(self, batch_id: int, entries: list[PageEntry], token: CancelToken) -> None:
         try:
             self._run_batch(batch_id, entries, token)
+        except ApiCancelled:
+            con.dim(f'Batch #{batch_id}: cancelled while coordinating; no further work will be applied.')
         except Exception as e:
             self._handle_batch_failure(batch_id, entries, "", f"Unexpected {type(e).__name__}: {e}")
         finally:
+            self.coordinator.release(batch_id)
             with self.lock:
                 self._active.pop(batch_id, None)
                 self._cancelled_ids.discard(batch_id)
@@ -1103,7 +1132,10 @@ class Pipeline:
             sent_note += f" · {_plural(dropped, 'site line', 'site lines')} removed"
         cancelled_note = f"{label}: cancelled during the term query; nothing was translated (pages are back in the pending pool)."
         try:
-            scout = self._scout_terms(label, entries, pages_text, token)
+            coordinated = self.coordinator.contains(batch_id)
+            scout = self._scout_terms(label, entries, pages_text, token, coordinated)
+            if coordinated:
+                self._coordinate_scout(batch_id, entries, scout, token)
             note = prompts.chapter_note([e.chapter for e in entries])
             messages = self._translation_messages(pages_text, scout, note)
         except ApiCancelled:
@@ -1119,6 +1151,22 @@ class Pipeline:
             self._log_dry_run(label, entries, messages, sent_note)
             return
         self._send_translation(batch_id, entries, messages, scout.lookup.first_seen, token, sent_note)
+
+    def _coordinate_scout(self, batch_id, entries, scout, token):
+        choices = self.coordinator.publish(batch_id, entries, scout.candidates, scout.lookup.first_seen, token)
+        shared = sum(1 for choice in choices.values() if choice.batch and choice.batch != batch_id)
+        reserved = sum(1 for choice in choices.values() if choice.batch == batch_id)
+        blocks = [coordination.render(choices)]
+        try:
+            blocks.append(coordination.preceding_context(self.cfg.book_dir, entries))
+        except (OSError, ValueError) as error:
+            con.warn(f'Batch #{batch_id}: preceding context unavailable: {escape(str(error))}')
+        scout.shared_context = '\n\n'.join(block for block in blocks if block)
+        with self.lock:
+            self.counters['coordinated_batches'] += 1
+            self.counters['shared_decisions'] += shared
+        if shared or reserved:
+            con.dim(f'Batch #{batch_id}: {reserved} provisional decisions · {shared} reused from other batches')
 
     def _spool_batch(self, batch_id: int, pages: list[str]) -> None:
         """Back up the batch's pages to _raw/ before any API call."""
@@ -1171,18 +1219,26 @@ class Pipeline:
         try:
             works, extras = self._prepare_chapters(entries, reply.chapters)
             repaired = self.cfg.repair
-            self._repair(log, label, works, token)
+            coordinated = self.coordinator.contains(batch_id)
+            context = coordination.render(self.coordinator.choices(batch_id)) if coordinated else ''
+            self._repair(log, label, works, token, context)
             if self._is_cancelled(batch_id):
-                raise ApiCancelled("Batch cancelled during repair")
-            chapters = self._finish_chapters(log, works, extras)
-            numbers = self._save_results(log, chapters, reply, first_seen, timing)
-            self._after_save(log, works, numbers)
-            self._record_source_reports(log, works, reply, numbers, batch_id)
-            self._reconcile(log, batch_id, entries, chapters, numbers)
-            self._mark_incomplete(log, batch_id, works, numbers, repaired)
-            self._check_term_drift(log, entries, chapters)
+                raise ApiCancelled('Batch cancelled during repair')
+            choices = self.coordinator.wait_commit(batch_id, token) if coordinated else {}
+            with self._commit_lock:
+                self._begin_commit(batch_id, token)
+                if coordinated:
+                    self._validate_consistency(log, works, reply, choices)
+                chapters = self._finish_chapters(log, works, extras)
+                numbers = self._save_results(log, chapters, reply, first_seen, timing)
+                self._after_save(log, works, numbers)
+                self._record_source_reports(log, works, reply, numbers, batch_id)
+                self._reconcile(log, batch_id, entries, chapters, numbers)
+                self._mark_incomplete(log, batch_id, works, numbers, repaired)
+                self._check_term_drift(log, entries, chapters)
+            self.coordinator.release(batch_id)
         except ApiCancelled:
-            log.head("info", "Cancelled during repair; nothing was saved (its pages are back in the pending pool)")
+            log.head('info', 'Cancelled before commit; no translation was saved')
             return
         finally:
             log.emit()
@@ -1191,6 +1247,26 @@ class Pipeline:
     # ------------------------------------------------------------------
     # Reviewer
     # ------------------------------------------------------------------
+
+    def _begin_commit(self, batch_id, token):
+        with self.lock:
+            if batch_id in self._cancelled_ids or (token is not None and token.is_cancelled):
+                raise ApiCancelled('Cancelled before commit')
+            info = self._active.get(batch_id)
+            if info is not None:
+                info['committing'] = True
+
+    def _validate_consistency(self, log, works, reply, choices):
+        report = consistency.reconcile(self.cfg.book_dir, works, reply, choices)
+        with self.lock:
+            self.counters['consistency_corrections'] += report.corrected
+            self.counters['consistency_conflicts'] += report.rejected
+        if report.corrected:
+            log.detail(f'Corrected {report.corrected} conflicting rendering(s) in aligned paragraphs')
+        if report.rejected:
+            log.detail(f'Intercepted {report.rejected} conflicting or unsupported registration(s)')
+        for warning in report.warnings:
+            log.warn('Consistency: ' + escape(warning))
 
     def _reviewer_on(self) -> bool:
         return bool(self.cfg.reviewer_model) and not self.cfg.dry_run
@@ -1483,7 +1559,7 @@ class Pipeline:
         span = _format_chapter_ranges([chapter for chapter, _ in items])
         log.warn(f"Incomplete: {escape(span)} saved with gaps (see 'missing'; 'retry incomplete' translates them again)")
 
-    def _repair(self, log: BatchLog, label: str, works: list, token) -> None:
+    def _repair(self, log: BatchLog, label: str, works: list, token, coordinated_context: str = '') -> None:
         """Ask again for missing paragraphs, at most repair.REPAIR_ROUNDS rounds. Raises ApiCancelled."""
         if not self.cfg.repair or not any(work.missing_ids() for work in works):
             return
@@ -1492,14 +1568,16 @@ class Pipeline:
             if round_no == 1 and too_many:
                 listed = ", ".join(f"{w.chapter_no} ({len(w.missing_ids())})" for w in too_many[:MAX_LISTED_NAMES])
                 log.warn(f"Too many missing paragraphs to patch, left for a full retranslation: {escape(listed)}")
-            if not targets or not self._repair_round(log, label, round_no, targets, token):
+            if not targets or not self._repair_round(log, label, round_no, targets, token, coordinated_context):
                 return
 
-    def _repair_round(self, log: BatchLog, label: str, round_no: int, targets: list, token) -> bool:
+    def _repair_round(self, log: BatchLog, label: str, round_no: int, targets: list, token, coordinated_context: str = '') -> bool:
         """One repair call. Returns True when it filled at least one paragraph."""
         request, used = repair.build_request(targets)
         if not used:
             return False
+        if coordinated_context:
+            request = coordinated_context + '\n\n' + request
         messages = prompts.build_repair_messages(self.cfg.book_dir, request, repair.chinese_text(used))
         con.sent(f"{label}: Repair round {round_no} sent ({escape(repair.describe_targets(used))})")
         try:
@@ -1587,7 +1665,7 @@ class Pipeline:
     # ------------------------------------------------------------------
 
     def _scout_terms(self, label: str, entries: list[PageEntry], pages_text: str,
-                     token: CancelToken | None = None) -> ScoutOutcome:
+                     token: CancelToken | None = None, coordinated: bool = False) -> ScoutOutcome:
         """Run the term query, re-sending it once if it fails.
 
         Returns an empty outcome when the lookup is off or in a dry run. Raises ScoutFailed when no
@@ -1604,7 +1682,7 @@ class Pipeline:
             again = f" [dim](attempt {attempt}/{SCOUT_ATTEMPTS})[/dim]" if attempt > 1 else ""
             con.sent(f"{label}: Term query sent ({len(entries)} pages · {span}){again}")
             try:
-                return self._scout_once(label, entries, pages_text, token)
+                return self._scout_once(label, entries, pages_text, token, coordinated)
             except ScoutFailed as e:
                 if not e.retryable:
                     raise
@@ -1616,26 +1694,28 @@ class Pipeline:
         raise ScoutFailed(f"sent {SCOUT_ATTEMPTS} times, last error: {reason}", reply, retryable=False)
 
     def _scout_once(self, label: str, entries: list[PageEntry], pages_text: str,
-                    token: CancelToken | None) -> ScoutOutcome:
+                    token: CancelToken | None, coordinated: bool = False) -> ScoutOutcome:
         """One term-query call plus the prior-usage search. Raises ScoutFailed or ApiCancelled."""
-        messages = prompts.build_scout_conversation(self.cfg.book_dir, pages_text)
+        messages = prompts.build_scout_conversation(self.cfg.book_dir, pages_text, coordinated=True) if coordinated else prompts.build_scout_conversation(self.cfg.book_dir, pages_text)
         try:
             raw_reply, usage = self.client.chat(
-                self.cfg, messages, max_tokens=SCOUT_MAX_TOKENS, cancel=token, label=f"{label}: Term query"
+                self.cfg, messages, max_tokens=8192 if coordinated else SCOUT_MAX_TOKENS, cancel=token, label=f"{label}: Term query"
             )
         except ApiError as e:
             raise ScoutFailed(f"API error: {_error_summary(e)}") from e
         self._record_usage(usage)
         reply_text = raw_reply if isinstance(raw_reply, str) else ""
-        proposed, err = parsing.parse_scout_reply(reply_text)
+        parser = parsing.parse_coordinated_scout if coordinated else parsing.parse_scout_reply
+        proposed, err = parser(reply_text)
         if err:
             raise ScoutFailed(f"unusable reply: {err}", reply_text)
         try:
-            result = self._lookup_prior_usage(entries, pages_text, proposed)
+            historical_candidates = [item for item in proposed if item.get('Type') not in ('character', 'convention')]
+            result = self._lookup_prior_usage(entries, pages_text, historical_candidates)
         except Exception as e:  # a local search problem; re-sending the query cannot fix it
             raise ScoutFailed(f"prior-usage search failed: {type(e).__name__}: {e}", reply_text, retryable=False) from e
         self._log_lookup(label, len(proposed), result)
-        return ScoutOutcome(result, messages, reply_text, ran=True)
+        return ScoutOutcome(result, messages, reply_text, candidates=proposed, ran=True)
 
     def _lookup_prior_usage(self, entries: list[PageEntry], pages_text: str,
                             proposed: list) -> termlookup.LookupResult:
@@ -1650,10 +1730,15 @@ class Pipeline:
         Raises ScoutFailed when a term query ran but its conversation cannot be continued.
         """
         if not scout.ran:
-            return prompts.build_messages(self.cfg.book_dir, pages_text, note=note)
+            messages = prompts.build_messages(self.cfg.book_dir, pages_text, note=note)
+            if scout.shared_context:
+                messages[-1]['content'] = scout.shared_context + '\n\n' + messages[-1]['content']
+            return messages
         if not scout.usable:
             raise ScoutFailed("the term query left no conversation to continue", scout.reply, retryable=False)
         try:
+            if scout.shared_context:
+                return prompts.build_translation_followup(scout.messages, scout.reply, scout.lookup.context, note, scout.shared_context)
             return prompts.build_translation_followup(scout.messages, scout.reply, scout.lookup.context, note)
         except ValueError as e:
             raise ScoutFailed(f"could not continue the term-query conversation: {e}", scout.reply, retryable=False) from e
@@ -2031,6 +2116,8 @@ class Pipeline:
                 "json_mode": self.cfg.json_mode,
                 "temperature": self.cfg.temperature,
                 "term_lookup": self.cfg.term_lookup,
+                "coordination": self.cfg.coordination,
+                "coordination_active": self.coordination_enabled(),
                 "repair": self.cfg.repair,
                 "reviewer": self.cfg.reviewer_model,
                 "review_all": self.cfg.review_all,
@@ -2051,6 +2138,9 @@ class Pipeline:
             self._drain_before_shutdown(timeout)
         self.stop_event.set()
         with self.lock:
+            cancelled = self._cancel_active_locked()
+            for _bid, entries in cancelled:
+                self.pool.add(entries, front=True)
             self.pool.notify()
             leftover = self.pool.drain_all()
             manual = self._cancel_manual_locked() or []

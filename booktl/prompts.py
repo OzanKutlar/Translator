@@ -485,7 +485,27 @@ def build_manual_prompt(book_dir: str, pages_text: str, note: str = "") -> str:
     return "\n\n".join(parts)
 
 
-def build_scout_conversation(book_dir: str, pages_text: str) -> list[dict]:
+COORDINATED_SCOUT_TURN = (
+    'Prepare shared translation decisions for concurrent batches. For THIS reply only, '
+    'do not translate the chapters and ignore the normal six-key response format.\n'
+    'Return one JSON object with candidateTerms, candidateCharacters and candidateConventions arrays.\n'
+    'candidateTerms covers up to 40 recurring proper nouns, named abilities, titles, items, factions, '
+    'places, ranks, effects and other coined terminology. Include Chinese, ProposedEnglish and Type.\n'
+    'candidateCharacters covers up to 30 newly introduced named people. Include Chinese and '
+    'ProposedEnglish. Use consistent romanization and recognizable original spellings for foreign names.\n'
+    'candidateConventions covers up to 10 recurring system labels or distinctive fixed expressions. '
+    'Include Chinese and ProposedEnglish. Never include ordinary vocabulary.\n'
+    'Copy Chinese directly from the story. Do not invent spellings, characters, titles or aliases. '
+    'Exclude established character names and existing locked terms. Omit uncertain proposals. '
+    'Do not infer hidden identities, future events or unsupported personal facts.\n'
+    'Example: {"candidateTerms":[{"Chinese":"血魔印","ProposedEnglish":"Blood Demon Seal","Type":"item"}],'
+    '"candidateCharacters":[{"Chinese":"艾琳","ProposedEnglish":"Irene"}],"candidateConventions":[]}\n'
+    'Empty arrays are valid. Return only JSON. A subsequent message will supply the final decisions '
+    'and ask for the complete translation.'
+)
+
+
+def build_scout_conversation(book_dir: str, pages_text: str, coordinated: bool = False) -> list[dict]:
     """Messages 1-3 of a batch conversation: translation instructions, book context, scout request with the pages.
 
     The translation call continues exactly these messages (see build_translation_followup), so both calls
@@ -499,7 +519,7 @@ def build_scout_conversation(book_dir: str, pages_text: str) -> list[dict]:
         messages.append({"role": "system", "content": "\n\n".join(context_blocks)})
     messages.append({
         "role": "user",
-        "content": f"{SCOUT_TURN}\n\n=== BEGIN PAGES ===\n\n{pages_text}\n\n=== END PAGES ==="
+        "content": f"{COORDINATED_SCOUT_TURN if coordinated else SCOUT_TURN}\n\n=== BEGIN PAGES ===\n\n{pages_text}\n\n=== END PAGES ==="
     })
     return messages
 
@@ -523,7 +543,7 @@ def _followup_text(prior_usage: str, note: str = "") -> str:
     return _with_note(text, note)
 
 
-def build_translation_followup(scout_messages, scout_reply, prior_usage: str = "", note: str = "") -> list[dict]:
+def build_translation_followup(scout_messages, scout_reply, prior_usage: str = "", note: str = "", coordinated_context: str = "") -> list[dict]:
     """Translation call that continues the scout conversation.
 
     Returns a new list: the scout messages unchanged, the scout reply as the assistant's turn, and a
@@ -543,7 +563,10 @@ def build_translation_followup(scout_messages, scout_reply, prior_usage: str = "
     messages.append({"role": "assistant", "content": scout_reply.strip()})
     if note is not None and not isinstance(note, str):
         raise ValueError("note must be a string")
-    messages.append({"role": "user", "content": _followup_text(prior_usage or "", note or "")})
+    followup = _followup_text(prior_usage or '', note or '')
+    if coordinated_context:
+        followup = followup.replace(TRANSLATE_NOW, coordinated_context + '\n\n' + TRANSLATE_NOW, 1)
+    messages.append({'role': 'user', 'content': followup})
     return messages
 
 

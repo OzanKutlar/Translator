@@ -76,6 +76,7 @@ class Config:
         self._host = "127.0.0.1"
         self._port = 5001
         self._term_lookup = True
+        self._coordination = True
         self._repair = True
         self._reviewer_model = ""   # "" means no reviewer
         self._review_all = False
@@ -262,6 +263,16 @@ class Config:
             self._term_lookup = bool(val)
 
     @property
+    def coordination(self) -> bool:
+        with self._lock:
+            return self._coordination
+
+    @coordination.setter
+    def coordination(self, val: bool):
+        with self._lock:
+            self._coordination = bool(val)
+
+    @property
     def repair(self) -> bool:
         """Ask again for paragraphs a reply left out before the chapter is saved."""
         with self._lock:
@@ -352,6 +363,9 @@ class Config:
         lookup_env = os.environ.get("TL_TERM_LOOKUP", "").strip().lower()
         lookup_off = bool(getattr(args, "no_term_lookup", False)) or lookup_env in ("0", "off", "false", "no")
         cfg.term_lookup = not lookup_off
+
+        coordination_env = os.environ.get('TL_COORDINATION', '').strip().lower()
+        cfg.coordination = not (getattr(args, 'no_coordination', False) or coordination_env in ('0', 'off', 'false', 'no'))
 
         repair_env = os.environ.get("TL_REPAIR", "").strip().lower()
         repair_off = bool(getattr(args, "no_repair", False)) or repair_env in ("0", "off", "false", "no")

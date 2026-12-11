@@ -127,6 +127,38 @@ The scraper sends the address of every page along with its content, and the late
 
 This needs `bookContent.js` 2.4 or later.
 
+## Coordinated Parallel Translation
+
+Set `concurrency 3` or `concurrency 4` to translate several batches simultaneously. Coordination activates automatically when concurrency exceeds one and prior-usage lookup is enabled.
+
+```text
+batch 10
+concurrency 4
+coordination on
+coordination status
+```
+
+Each worker scouts its own pages. The scouts run concurrently and propose new glossary terms, character names and recurring conventions. The coordinator publishes decisions in dispatch order and supplies relevant decisions to later workers, including terms their own scouts missed.
+
+Existing glossary entries and character names take precedence. When historical excerpts need interpretation, a later batch containing the same candidate waits for the earlier batch to resolve it. Temporary proposals stay in memory. They do not immediately modify the permanent glossary.
+
+Translation calls retain their scout conversation prefix. A short excerpt from the preceding raw chapter is included when available for speaker and narrative continuity. The excerpt is reference material only.
+
+Before saving, competing registrations are checked against the coordinated decisions and current book data. An unambiguous competing rendering can be corrected locally in its matching marked paragraph. Ambiguous cases are reported and left for review. The optional reviewer remains available.
+
+Completed batches commit in dispatch order. A worker may wait for an earlier batch before saving. Failed and cancelled batches release their position. No additional model call is required for routine coordination. The expanded scout can consume more tokens.
+
+- `coordination on` enables shared decisions.
+- `coordination off` restores independent translation decisions.
+- `coordination status` displays active coordination work.
+- `coordination list` displays provisional names and terms.
+- `--no-coordination` or `TL_COORDINATION=off` disables coordination at startup.
+- `lookup off` leaves coordination on standby once outstanding coordinated work has completed.
+
+Change coordination mode after active batches finish. Book switching is blocked while pages, manual sessions or active translation and review work remain associated with the current book.
+
+Coordination works within one running Translator process. Running separate Translator processes against the same book is unsupported. The coordinator reduces terminology drift but cannot establish narrative facts absent from the source or guarantee that a model obeys every decision.
+
 ## How Pages Flow
 
 Every scraped page goes into one **pending pool**. Batches are not formed in advance: a worker cuts a batch from the front of the pool only when it is free to send one, using the batch size set at that moment. Running `batch 5` therefore applies to the very next batch.

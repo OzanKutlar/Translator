@@ -299,6 +299,28 @@ def parse_scout_reply(raw_response: str) -> tuple[list[dict], str | None]:
     return entries, None
 
 
+def parse_coordinated_scout(raw_response: str) -> tuple[list[dict], str | None]:
+    """Read optional character and convention proposals without changing legacy scout parsing."""
+    entries, error = parse_scout_reply(raw_response)
+    if error:
+        return [], error
+    payload, error = _load_payload(raw_response)
+    if error or not isinstance(payload, dict):
+        return entries, error
+    for field_name, kind in (('candidateCharacters', 'character'), ('candidateConventions', 'convention')):
+        items = payload.get(field_name, [])
+        if not isinstance(items, list):
+            return [], f'{field_name} must be an array'
+        for item in items[:MAX_SCOUT_ENTRIES]:
+            entry = _scout_entry(item)
+            if entry and entry['ProposedEnglish']:
+                entry['Type'] = kind
+                entries.append(entry)
+            if len(entries) >= MAX_SCOUT_ENTRIES:
+                return entries[:MAX_SCOUT_ENTRIES], None
+    return entries, None
+
+
 MAX_REPAIR_ENTRIES = 200   # far more than one repair call asks for
 
 

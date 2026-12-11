@@ -3,6 +3,36 @@
 import json
 import os
 import re
+import tempfile
+import threading
+from functools import wraps
+
+_file_lock = threading.RLock()
+
+
+def _synchronized(function):
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        with _file_lock:
+            return function(*args, **kwargs)
+    return guarded
+
+
+def _atomic_text(path, text):
+    directory = os.path.dirname(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, delete=False) as stream:
+            temporary = stream.name
+            stream.write(text)
+        os.replace(temporary, path)
+    except OSError:
+        if temporary and os.path.exists(temporary):
+            try:
+                os.remove(temporary)
+            except OSError as cleanup_error:
+                raise OSError(f'Cannot clean up character temporary file: {cleanup_error}') from cleanup_error
+        raise
 
 from .storage import sanitize_filename
 
@@ -12,6 +42,7 @@ MIN_DRIFT_NAME_LENGTH = 2
 _NAME_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z'’-]{2,}")
 
 
+@_synchronized
 def load_characters(book_dir: str) -> dict:
     """Load Chinese -> English markdown mapping from Characters/Characters.json."""
     path = os.path.join(book_dir, "Characters", "Characters.json")
@@ -24,15 +55,16 @@ def load_characters(book_dir: str) -> dict:
         return {}
 
 
+@_synchronized
 def save_characters(book_dir: str, char_map: dict) -> None:
     """Persist character mapping back to Characters/Characters.json."""
     chars_dir = os.path.join(book_dir, "Characters")
     os.makedirs(chars_dir, exist_ok=True)
     path = os.path.join(chars_dir, "Characters.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(char_map, f, ensure_ascii=False, indent=2)
+    _atomic_text(path, json.dumps(char_map, ensure_ascii=False, indent=2) + '\n')
 
 
+@_synchronized
 def get_character_context(book_dir: str, chinese_text: str) -> str:
     """Scan raw text for known character occurrences and assemble Markdown descriptions."""
     char_map = load_characters(book_dir)
@@ -192,15 +224,18 @@ def _add_char(chars_dir: str, char_map: dict, act: dict, summary: dict) -> None:
         return
     md_filename = _char_filename(english)
     md_path = os.path.join(chars_dir, md_filename)
-    if os.path.exists(md_path):
-        if _map_alias(char_map, chinese, md_filename):
-            summary["associated"].append(english)
+    existing = char_map.get(chinese)
+    if existing is not None:
+        if existing != md_filename:
+            summary['failed'].append(f'{chinese} already maps to {existing}; rejected {md_filename}')
         else:
-            summary["skipped"].append(f"AddChar '{english}' already exists")
+            summary['skipped'].append(f"AddChar '{english}' already exists")
+        return
+    if os.path.exists(md_path) or any(isinstance(v, str) and v.casefold() == md_filename.casefold() for v in char_map.values()):
+        summary['failed'].append(f'{english} already has a profile; use AssosiateChar for a confirmed alias')
         return
     try:
-        with open(md_path, "w", encoding="utf-8") as f:
-            f.write(f"# {english}\n\n{_field(act, 'Description')}\n")
+        _atomic_text(md_path, f"# {english}\n\n{_field(act, 'Description')}\n")
     except OSError as e:
         summary["failed"].append(f"AddChar '{english}': {e}")
         return
@@ -215,6 +250,8 @@ def _modified_content(current: str, act: dict) -> tuple[str | None, str | None]:
         addition = _field(act, "Content")
         if not addition:
             return None, "empty addition"
+        if addition in current:
+            return None, 'information already present'
         return current.rstrip() + "\n\n" + addition + "\n", None
     if mod_type == "replacement":
         find = act.get("Find", "")
@@ -245,8 +282,7 @@ def _mod_char(chars_dir: str, char_map: dict, act: dict, summary: dict) -> None:
         summary["skipped"].append(f"ModChar '{english}': {reason}")
         return
     try:
-        with open(md_path, "w", encoding="utf-8") as f:
-            f.write(updated)
+        _atomic_text(md_path, updated)
     except OSError as e:
         summary["failed"].append(f"ModChar '{english}' write: {e}")
         return
@@ -287,6 +323,7 @@ def _apply_action(chars_dir: str, char_map: dict, act, summary: dict) -> None:
     handler(chars_dir, char_map, act, summary)
 
 
+@_synchronized
 def process_character_actions(book_dir: str, actions: list) -> dict:
     """Apply LLM character actions and return a summary (see _new_summary)."""
     summary = _new_summary()
@@ -302,7 +339,18 @@ def process_character_actions(book_dir: str, actions: list) -> dict:
     except OSError as e:
         summary["failed"].append(f"could not create Characters folder: {e}")
         return summary
-    char_map = load_characters(book_dir)
+    map_path = os.path.join(chars_dir, 'Characters.json')
+    try:
+        if os.path.exists(map_path):
+            with open(map_path, 'r', encoding='utf-8') as stream:
+                char_map = json.load(stream)
+            if not isinstance(char_map, dict):
+                raise ValueError('expected a character mapping object')
+        else:
+            char_map = {}
+    except (OSError, ValueError) as error:
+        summary['failed'].append(f'Cannot read Characters.json; original preserved: {error}')
+        return summary
     for act in actions:
         _apply_action(chars_dir, char_map, act, summary)
     try:
