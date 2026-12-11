@@ -1190,7 +1190,10 @@ class Pipeline:
             deferred = self._run_batch(batch_id, entries, token) is True
         except ApiCancelled:
             con.dim(f'Batch #{batch_id}: cancelled while coordinating; no further work will be applied.')
-        except Exception as e:  # one bad batch must never kill the worker            self._handle_batch_failure(batch_id, entries, "", f"Unexpected {type(e).__name__}: {e}")
+        except Exception as e:
+            self._handle_batch_failure(
+                batch_id, entries, '', f'Unexpected {type(e).__name__}: {e}'
+            )
         finally:
             if not deferred:
                 self._complete_batch(batch_id)
