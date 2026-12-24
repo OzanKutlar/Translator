@@ -1,29 +1,20 @@
-"""Audit translated chapters offline and send the problem chapters to combineCopy with the findings.
+"""Audit translated chapters and send selected chapters with findings to combineCopy.
 
   python audit.py -b "My Book" --range 1200-1250
   python audit.py --next 25                 the 25 chapters after the last audit
-  python audit.py --end 100 --align         first build missing paragraph alignments with a model
-  python audit.py --middle 20 --dry-run     print the commands and save the findings only
+  python audit.py --end 100 --align         align chapters with raw pages first
+  python audit.py --middle 20 --review-all --dry-run
 
-Pick a book and a range as in inquire.py, or continue after the last audit with --next N. Every chapter
-in the range is checked from disk (no model is called unless --align is given). The chapters with
-problems are listed, the prompt is saved to <Book>/_qa/audit/audit_<time>.md, and combineCopy runs with
---prompt-pipe and the English file and raw page of every chapter sent, with the prompt piped in:
+Chapters with a raw page receive source checks. Translation-only chapters are sent for editorial
+review, even when the automatic checks are clean. Use --review-all to include every readable chapter
+and --extra-tns for a broader translator's note pass. --no-tns omits the note pass.
 
-  combineCopy --prompt-pipe './Book/Chapter 812.md' './Book/_raw/chapters/ch_000812.txt' …
-
-Findings larger than combineCopy's 2 MB limit, or a command line too long for Windows, are split into
-parts by chapter; the script waits for Enter between parts. A part counts as audited once combineCopy
-finishes it, and <Book>/_qa/audit/progress.json records how far the book has been audited.
-
-By default the prompt also asks the receiving model to add the Translator's Notes a sent chapter is
-missing, with worked examples; --no-tns leaves that out. --extra-tns also sends the chapters without
-findings and asks for poem and film sources, title references and author slips. Translator's Notes stay
-inline, so auditor's [note] findings are left out either way.
+combineCopy receives the English file and, when available, the raw page for each chapter sent, with
+the findings piped in. Findings are saved under <Book>/_qa/audit. Large prompts or command lines are
+split by chapter. A part counts as audited once combineCopy finishes it.
 """
 
 import argparse
-import dataclasses
 import os
 import sys
 import time
@@ -58,20 +49,13 @@ PS_NOTE = (
     "else { combineCopy.exe @args } }\n"
     "The findings are also saved to {path}."
 )
-NOTE_KIND = "note"
-CLEAN_CHAPTER_NOTE = (
-    "No automatic findings. Check this chapter only for missing translator's notes (see the examples above)."
-)
 EXTRA_TN_INSTRUCTIONS = """\
 ## More translator's notes
-Some chapters below have no automatic findings; they are included only for the note check above. In every
-chapter, also add notes for:
-- lines taken from poems, songs, classics or films (name the work and its author; quote at most one line);
-- references to the novel's own title, or to real people, places and events;
-- author slips the translation copies or quietly fixes, such as a count that does not match its list or a
-  number that contradicts an earlier chapter;
-- typos in the source that change how a line reads.
-Follow the rules above, and leave a note out when you are unsure where a line comes from."""
+Also look for supported literary and film references, references to the novel's title, and real people,
+places, and events. Name a work or its author only when the available evidence supports the attribution.
+Check suspected author slips and source typos against the raw when it is included. In translation-only
+chapters you can flag a contradiction visible in the English and ask for source verification.
+"""
 
 
 # ----------------------------------------------------------------------
@@ -79,7 +63,7 @@ Follow the rules above, and leave a note out when you are unsure where a line co
 # ----------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Audit translated chapters and send problem chapters to combineCopy.")
+    parser = argparse.ArgumentParser(description="Audit translated chapters and send selected chapters to combineCopy.")
     parser.add_argument("-b", "--book", help="Book folder name (skips the book menu)")
     parser.add_argument("-l", "--library", default=DEFAULT_LIBRARY, help="Library folder (default: ../TranslateBook)")
     ranges = add_range_args(parser)
@@ -89,11 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--command", default=DEFAULT_COMMAND, help="Command to run (default: combineCopy)")
     parser.add_argument("--findings-out", help="Where to save the findings (default: <Book>/_qa/audit/audit_<time>.md)")
     parser.add_argument("--instructions", help="File with your own instructions to put above the findings")
+    parser.add_argument("--review-all", action="store_true",
+                        help="Send every readable chapter for editorial review")
     notes = parser.add_mutually_exclusive_group()
     notes.add_argument("--no-tns", action="store_true",
-                       help="Do not ask the receiving model for missing translator's notes")
+                       help="Skip translator's note review and suggestions")
     notes.add_argument("--extra-tns", action="store_true",
-                       help="Also send chapters without findings for the note check; costs far more tokens")
+                       help="Send every readable chapter and broaden the translator's note review")
     parser.add_argument("--no-extra-tns", action="store_true",
                         help="The default; accepted so older commands keep working")
     parser.add_argument("--max-prompt-bytes", type=int, default=DEFAULT_PROMPT_BYTES,
@@ -218,9 +204,19 @@ def _align_config(args, book_dir: str, book: str):
 
 def run_alignment(args, book_dir: str, book: str, chapters: list, translated: dict) -> bool:
     """Build alignment files with a model. Returns False when the user cancelled."""
-    targets = _align_targets(book_dir, chapters, args.realign)
+    library, book_name = os.path.split(book_dir)
+    with_raw = [
+        chapter for chapter in chapters
+        if os.path.isfile(os.path.join(library, *combine.raw_parts(book_name, chapter)))
+    ]
+    skipped = len(chapters) - len(with_raw)
+    if skipped:
+        con.info(f"Alignment requires raws. {skipped} chapter(s) will receive translation-only review.")
+    if not with_raw:
+        return True
+    targets = _align_targets(book_dir, with_raw, args.realign)
     if not targets:
-        con.info("Every chapter in the range already has a paragraph alignment.")
+        con.info("Every chapter with a raw page already has a paragraph alignment.")
         return True
     cfg, client = _align_config(args, book_dir, book)
     if cfg is None:
@@ -241,20 +237,14 @@ def run_alignment(args, book_dir: str, book: str, chapters: list, translated: di
 # Audit and report
 # ----------------------------------------------------------------------
 
-def _drop_note_findings(audit):
-    """The audit without [note] findings: TNs stay inline here, so auditor's notes-list advice does not apply."""
-    if audit.error or not any(f.kind == NOTE_KIND for f in audit.findings):
-        return audit
-    kept = [f for f in audit.findings if f.kind != NOTE_KIND]
-    return dataclasses.replace(audit, findings=kept)
-
-
-def audit_range(book_dir: str, chapters: list, translated: dict) -> list:
+def audit_range(book_dir: str, chapters: list, translated: dict, *, tns: bool = True) -> list:
     ctx = auditor.load_context(book_dir)
     for warning in ctx.warnings[:MAX_LISTED_ERRORS]:
         con.warn(escape(warning))
-    audits = [auditor.audit_chapter(book_dir, c, os.path.join(book_dir, translated[c]), ctx) for c in chapters]
-    return [_drop_note_findings(a) for a in audits]
+    return [
+        auditor.audit_chapter(book_dir, c, os.path.join(book_dir, translated[c]), ctx, tns=tns)
+        for c in chapters
+    ]
 
 
 def _kinds(audit) -> str:
@@ -272,36 +262,33 @@ def print_summary(audits: list) -> list:
     problems = [a for a in audits if not a.error and a.problems]
     if problems:
         table = Table(title=f"Problem chapters ({len(problems)} of {len(audits)})", border_style="red")
-        for column in ("Chapter", "Alignment", "Problems", "Info"):
+        for column in ("Chapter", "Evidence", "Problems", "Info"):
             table.add_column(column)
         for audit in problems[:MAX_TABLE_ROWS]:
             info = sum(1 for f in audit.findings if f.info)
-            table.add_row(str(audit.chapter), "exact" if audit.aligned else "count only", escape(_kinds(audit)), str(info or ""))
+            table.add_row(str(audit.chapter), audit.evidence, escape(_kinds(audit)), str(info or ""))
         con.console.print(table)
     clean = len(audits) - len(problems) - len(errors)
     con.info(f"{clean} chapter(s) without problems, {len(problems)} with problems, {len(errors)} skipped.")
     return problems
 
 
-def _render_clean(chapter: int, files: list) -> str:
-    names = ", ".join(str(f) for f in files)
-    return f"## Chapter {chapter}\nFiles: {names}\n{CLEAN_CHAPTER_NOTE}"
-
-
 def _blocks(library: str, book: str, translated: dict, audits: list) -> list:
     blocks = []
     for audit in audits:
-        files = combine.collect_files(library, book, translated, audit.chapter, audit.chapter).files
-        text = auditor.render_chapter(audit, files) if audit.problems else _render_clean(audit.chapter, files)
-        blocks.append((audit.chapter, text, files))
+        if audit.has_raw:
+            files = combine.collect_files(library, book, translated, audit.chapter, audit.chapter).files
+            if not files:
+                raise ValueError(f"Chapter {audit.chapter}: raw page disappeared during the audit. Run the audit again.")
+        else:
+            files = [combine.relative(book, translated[audit.chapter])]
+        blocks.append((audit.chapter, auditor.render_chapter(audit, files), files))
     return blocks
 
 
-def _chapters_to_send(audits: list, problems: list, extra_tns: bool) -> list:
-    """Every readable chapter with --extra-tns, otherwise only the problem chapters."""
-    if not extra_tns:
-        return problems
-    return [a for a in audits if not a.error]
+def _chapters_to_send(audits: list, review_all: bool) -> list:
+    """Send translation-only chapters, problem chapters, and any others selected for full review."""
+    return [a for a in audits if not a.error and (review_all or not a.has_raw or a.problems)]
 
 
 def _fits_function(command: str, windows: bool):
@@ -501,15 +488,19 @@ def run(args) -> int:
     con.ok(f"[bold green]{escape(book)}[/bold green]: auditing {escape(format_chapter_ranges(chapters))}")
     if args.align and not run_alignment(args, book_dir, book, chapters, translated):
         con.warn("Alignment cancelled; auditing with the alignments that exist.")
-    audits = audit_range(book_dir, chapters, translated)
+    audits = audit_range(book_dir, chapters, translated, tns=tns)
     problems = print_summary(audits)
-    to_send = _chapters_to_send(audits, problems, extra_tns)
+    to_send = _chapters_to_send(audits, args.review_all or extra_tns)
     if not to_send:
-        con.ok("Nothing to send." if extra_tns else "No problem chapters; nothing to send.")
+        con.ok("Nothing to send.")
         if not args.dry_run:
             _record(book_dir, span, "")
         return EXIT_OK
-    parts, prompts, command_error = _plan(args, book, library, translated, to_send, instructions)
+    try:
+        parts, prompts, command_error = _plan(args, book, library, translated, to_send, instructions)
+    except (OSError, ValueError) as e:
+        con.fail(escape(str(e)))
+        return EXIT_COMMAND
     findings_path = _findings_path(args, book_dir)
     save_findings(findings_path, prompts)
     if command_error:

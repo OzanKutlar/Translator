@@ -134,8 +134,10 @@ def _notes(data) -> list:
     return notes
 
 
-def load_source(book_dir: str, chapter: int, md_path) -> tuple[ChapterSource | None, str]:
-    """The saved chapter with its alignment, or its raw page when it has none. Returns (source, error)."""
+def load_source(
+    book_dir: str, chapter: int, md_path, *, allow_missing_raw: bool = False
+) -> tuple[ChapterSource | None, str]:
+    """Load a saved chapter. With allow_missing_raw, use English alone when the raw is absent."""
     if not md_path:
         return None, f"Chapter {chapter}: no translated file"
     try:
@@ -143,15 +145,18 @@ def load_source(book_dir: str, chapter: int, md_path) -> tuple[ChapterSource | N
     except (OSError, ValueError) as e:
         return None, f"Chapter {chapter}: could not read the translation ({e})"
     data = segments.load_alignment(book_dir, chapter)
+    if data is None or allow_missing_raw:
+        try:
+            page = storage_page(book_dir, chapter)
+        except (OSError, ValueError) as e:
+            return None, f"Chapter {chapter}: could not read the raw page ({e})"
+        if allow_missing_raw and (not page or not page.strip()):
+            return ChapterSource(chapter, md_path, text, [], {}), ""
+        if not page:
+            return None, f"Chapter {chapter}: no raw page to compare with"
     if data is not None:
         zh, en = segments.alignment_texts(data)
         return ChapterSource(chapter, md_path, text, zh, en, _skips(data), _notes(data), True), ""
-    try:
-        page = storage_page(book_dir, chapter)
-    except (OSError, ValueError) as e:
-        return None, f"Chapter {chapter}: could not read the raw page ({e})"
-    if not page:
-        return None, f"Chapter {chapter}: no raw page to compare with"
     return ChapterSource(chapter, md_path, text, segments.clean_raw(page), {}), ""
 
 

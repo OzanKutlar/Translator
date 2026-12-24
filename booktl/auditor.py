@@ -1,7 +1,7 @@
 """Offline audit of saved translations: the pipeline's checks run over a range of chapters.
 
 Nothing is sent to a model unless align_chapter() is called. For each chapter the audit reads its
-translation, its raw page and, when it has one, its alignment file, then collects findings:
+translation and uses its raw page and alignment when available, then collects findings:
   omission    paragraphs with no English (aligned), or far fewer English paragraphs (unaligned)
   addition    English paragraphs an audit alignment could not match to any Chinese paragraph
   length      paragraphs or chapters far shorter or longer than the book usually translates to
@@ -44,16 +44,18 @@ _LINK_RE = re.compile(r"^\[\[[^\]]*\]\]$")
 _BLOCK_SPLIT_RE = re.compile(r"\n\s*\n")
 
 DEFAULT_INSTRUCTIONS = (
-    "You are checking a Chinese-to-English novel translation. Each chapter below is attached as two files: its "
-    "English translation (Chapter N.md) and then its raw Chinese web page (ch_00000N.txt; ignore any site text "
-    "above the chapter title and from (本章完) on). Automatic checks flagged the problems listed under each "
-    "chapter. ⟦n⟧ numbers the story paragraphs of the raw page: ⟦0⟧ is the chapter title line, ⟦1⟧ the first "
-    "paragraph after it; site lines are not counted. The quoted ZH/EN lines show where to look.\n\n"
-    "For each numbered finding: compare the English with the Chinese and say whether the problem is real. "
-    "If it is, give the exact fix as the English text to find and the English text to replace it with, and "
-    "translate missing paragraphs in the style of the surrounding English. Findings under \"Information only\" "
-    "are context; do not change text because of them. Do not rewrite anything for style, and keep names and "
-    "terms exactly as the translation uses them unless a finding is about them."
+    "Review each attached English chapter. Each chapter's evidence line identifies whether the raw Chinese "
+    "web page is included. When it is included, ignore site text above the title and from (本章完) on. "
+    "⟦0⟧ marks the title and ⟦1⟧ the first story paragraph. Use the quoted ZH/EN lines to locate findings.\n\n"
+    "For chapters with a raw page, verify numbered findings against the Chinese where relevant. Correct "
+    "mistranslations and translate confirmed missing passages in the style of the surrounding English. "
+    "For translation-only chapters, assess what the English and supplied context can support. Mark suspected "
+    "source issues as needing the raw to verify. Never infer the original wording or supply missing passages.\n\n"
+    "Independently re-evaluate the English in each chapter for readability, dialogue, voice, continuity, "
+    "and terminology. Fix concrete problems while preserving meaning, character voice, and established names "
+    "and terms. Use information-only findings as context. Give a short assessment per chapter, followed by "
+    "exact English search and replacement text for each proposed edit. Combine edits that affect the same "
+    "passage into one replacement. Say when a chapter needs no changes."
 )
 
 TN_EXAMPLES = """\
@@ -69,27 +71,25 @@ Explaining tactics to him was a complete waste of breath.*
 (TN: The original uses the idiom 对牛弹琴, literally 'playing the lute to a cow': wasting words on someone who cannot understand them.)"""
 
 TN_PASS_INSTRUCTIONS = """\
-## Missing translator's notes
-Translator's Notes are part of this translation: readers want to learn what a Chinese reader catches without
-help. While you check each chapter, also add a (TN: ...) wherever the English is correct but loses something
-and the chapter has no note for it yet:
-- idioms (成语), proverbs, sayings and 歇后语;
-- everyday or reduplicated expressions with a vivid literal image, such as 鬼精鬼精;
-- wordplay and jokes that only work in Chinese;
-- forms of address, customs, and historical or legendary figures a Western reader would not know.
-Skip a note only when the English keeps both the meaning and the image. A chapter with no automatic
-findings may still need notes.
+## Missing translator's notes and review of existing notes
+Review the inline notes already in each chapter. Keep useful, accurate notes. Revise misleading, vague,
+or wordy notes, and remove duplicates or notes that only repeat the English. Check placement and clarify
+which phrase each note explains. Add a concise note where a supported explanation of an idiom, wordplay,
+form of address, custom, or allusion would help a reader understand the passage.
 
-Rules:
-- Put each note in its own paragraph right after the paragraph it explains.
-- Put a * in the English directly after the word, phrase or sentence the note explains (after the closing
-  quotation mark when that ends a line of dialogue), so readers know which line it refers to. Every note
-  gets its own *.
-- Name the Chinese you explain, with its pinyin and literal meaning, then say what it means here.
-- Keep each note to one or two short sentences of plain English, and state only what you are sure of.
-- Change nothing else in the translation for a note, and do not repeat a note the chapter already has.
-- For each note, give the English paragraph to find exactly as it is now, and as the replacement that
-  paragraph with its *, a blank line, then the note.
+Use the raw, when attached, to verify any claim about the original, including pinyin, literal images,
+typos, and wording. In translation-only chapters, use the English and details explicitly supplied by
+existing notes. Treat claims in existing notes as unverified. Do not guess Chinese wording, pinyin,
+attributions, or author errors. Flag substantive claims that need a source check and leave uncertain
+new explanations out. The source-backed examples below illustrate format and depth.
+
+- Put each note in its own paragraph directly after the paragraph it explains.
+- Every note gets its own * after the phrase or sentence it explains (after the closing quotation mark
+  when that ends a line of dialogue). Remove the marker for a deleted note if it no longer refers to a note.
+- Keep notes to one or two short sentences. Include source wording, pinyin, literal meaning, or attribution
+  when it helps and is supported by the available evidence.
+- Give one exact English search-and-replace block per affected passage, including existing notes and
+  markers in the search text when changing them.
 
 """ + TN_EXAMPLES
 
@@ -121,6 +121,15 @@ class ChapterAudit:
     aligned: bool = False
     findings: list = field(default_factory=list)
     error: str = ""
+    has_raw: bool = True
+
+    @property
+    def evidence(self) -> str:
+        if not self.has_raw:
+            return "Translation only (raw unavailable)"
+        if self.aligned:
+            return "Raw and paragraph alignment"
+        return "Raw (automatic paragraph comparison by count)"
 
     @property
     def problems(self) -> list:
@@ -331,19 +340,23 @@ def _style_findings(source, ctx: AuditContext) -> list[Finding]:
     return [Finding("style", f.text, info=not f.grammar) for f in style.check_text(source.text, ctx.caps)]
 
 
-def audit_chapter(book_dir: str, chapter: int, md_path, ctx: AuditContext) -> ChapterAudit:
-    """Every finding for one saved chapter; error is set when it cannot be read."""
-    source, err = edits.load_source(book_dir, chapter, md_path)
+def audit_chapter(book_dir: str, chapter: int, md_path, ctx: AuditContext, *, tns: bool = True) -> ChapterAudit:
+    """Collect findings using the evidence available for this chapter."""
+    source, err = edits.load_source(book_dir, chapter, md_path, allow_missing_raw=True)
     if source is None:
         return ChapterAudit(chapter, error=err)
-    data = segments.load_alignment(book_dir, chapter) if source.aligned else None
-    findings = _aligned_omissions(source, data) if source.aligned else _count_omissions(source)
-    findings += _length_findings(source, ctx.usual)
-    findings += _note_findings(source)
-    findings += _name_term_findings(source, ctx)
+    has_raw = bool(source.zh)
+    findings = []
+    if has_raw:
+        data = segments.load_alignment(book_dir, chapter) if source.aligned else None
+        findings = _aligned_omissions(source, data) if source.aligned else _count_omissions(source)
+        findings += _length_findings(source, ctx.usual)
+        findings += _name_term_findings(source, ctx)
     findings += _record_findings(chapter, ctx)
     findings += _style_findings(source, ctx)
-    return ChapterAudit(chapter, source.aligned, findings[:MAX_FINDINGS])
+    if tns:
+        findings += _note_findings(source)
+    return ChapterAudit(chapter, source.aligned, findings[:MAX_FINDINGS], has_raw=has_raw)
 
 
 # ----------------------------------------------------------------------
@@ -359,8 +372,9 @@ def render_chapter(audit: ChapterAudit, files) -> str:
     lines = [f"## Chapter {audit.chapter}"]
     if files:
         lines.append("Files: " + ", ".join(files))
-    lines.append("Alignment: exact (paragraph alignment file)" if audit.aligned
-                 else "Alignment: none (paragraphs compared by count only)")
+    lines.append(f"Evidence: {audit.evidence}")
+    if not audit.problems:
+        lines.append("No automatic problems flagged. Review the English independently.")
     for number, finding in enumerate(audit.problems, start=1):
         lines.append(f"{number}. [{finding.kind}] {finding.text}")
         for quote in finding.quotes:
