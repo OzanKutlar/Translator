@@ -1,9 +1,10 @@
 """Tests for name recovery and paragraph-referenced character evidence."""
 
+import os
 import tempfile
 import unittest
 
-from booktl import character_names, characters, knowledge, segments
+from booktl import character_names, characters, commands, knowledge, segments
 
 CHINESE = "林枫"
 SOURCE = "林枫进入了大厅。"
@@ -68,6 +69,48 @@ class CharacterNameTests(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def test_recovered_name_is_searchable_without_registration(self):
+        character_names.record(self.book, 1, [SOURCE], {1: ENGLISH}, [name_candidate()])
+        self.assertNotIn(CHINESE, characters.name_map(self.book))
+        names, english = commands._character_names(self.book, "Lin Feng")
+        self.assertEqual(names, [CHINESE])
+        self.assertEqual(english, "Lin Feng")
+        self.assertNotIn(CHINESE, characters.name_map(self.book))
+
+    def test_proposed_name_supports_case_insensitive_lookup(self):
+        character_names.record(self.book, 1, [SOURCE], {}, [name_candidate()])
+        names, english = commands._character_names(self.book, "lin feng")
+        self.assertEqual(names, [CHINESE])
+        self.assertEqual(english, "Lin Feng")
+
+    def test_proposed_name_supports_partial_lookup(self):
+        character_names.record(self.book, 1, [SOURCE], {}, [name_candidate()])
+        names, _ = commands._character_names(self.book, "Feng")
+        self.assertEqual(names, [CHINESE])
+
+    def test_confirmed_name_can_restore_existing_profile_mapping(self):
+        folder = os.path.join(self.book, "Characters")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "Lin Feng.md")
+        original = "# Lin Feng\n\nExisting character profile.\n"
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(original)
+        character_names.record(self.book, 1, [SOURCE], {1: ENGLISH}, [name_candidate()])
+        self.assertNotIn(CHINESE, characters.name_map(self.book))
+        ok, message = character_names.register_confirmed(self.book, CHINESE, "Lin Feng")
+        self.assertTrue(ok, message)
+        self.assertEqual(characters.name_map(self.book)[CHINESE], "Lin Feng")
+        with open(path, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), original)
+
+    def test_ambiguous_unregistered_name_is_not_merged(self):
+        character_names.record(self.book, 1, [SOURCE], {}, [name_candidate()])
+        other = {"Chinese": "林峰", "English": "Lin Feng", "SourceId": 1}
+        character_names.record(self.book, 2, ["林峰走了进来。"], {}, [other])
+        names, english = commands._character_names(self.book, "Lin Feng")
+        self.assertEqual(names, [])
+        self.assertEqual(english, "")
 
     def test_verified_rendering_is_registered(self):
         character_names.record(self.book, 1, [SOURCE], {1: ENGLISH}, [name_candidate()])

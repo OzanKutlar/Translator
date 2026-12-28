@@ -724,27 +724,58 @@ def cmd_characters(ctx: ReplContext, args: list[str]) -> None:
 
 
 def _character_names(book_dir: str, query: str) -> tuple[list[str], str]:
-    """Resolve Chinese names or established English names without guessing ambiguous matches."""
+    """Resolve Chinese, registered, recovered and proposed English character names."""
+    query = query.strip()
+    if not query:
+        return [], ""
     index = _character_index(book_dir)
     folded = query.casefold()
-    exact = [chinese for chinese, row in index.items()
-             if chinese.casefold() == folded or row[0].casefold() == folded]
+    proposals = {}
+    for candidate in character_names.candidates(book_dir):
+        chinese = candidate["chinese"]
+        if chinese in index and not index[chinese][0]:
+            proposals.setdefault(chinese, set()).add(candidate["english"])
+
+    # An exact original Chinese name has highest priority, followed by an
+    # existing locked English name and then an unregistered English candidate.
+    exact = [name for name in index if name.casefold() == folded]
     if not exact:
-        matches = [chinese for chinese, row in index.items()
-                   if folded in chinese.casefold() or folded in row[0].casefold()]
-        if len(matches) != 1:
-            if matches:
-                con.warn("Ambiguous character name. Use 'characters <search>' to choose an exact name.")
-            return [], ""
-        exact = matches
-    english_names = {index[name][0] for name in exact if index[name][0]}
-    if len(english_names) > 1:
-        con.warn("Ambiguous character identity. Enter the exact Chinese name.")
+        exact = [name for name, row in index.items()
+                 if row[0] and row[0].casefold() == folded]
+    if not exact:
+        exact = [name for name, variants in proposals.items()
+                 if any(variant.casefold() == folded for variant in variants)]
+
+    if not exact:
+        exact = [name for name, row in index.items()
+                 if folded in name.casefold()
+                 or (row[0] and folded in row[0].casefold())
+                 or any(folded in variant.casefold() for variant in proposals.get(name, ()))]
+
+    if not exact:
         return [], ""
+
+    english_names = {index[name][0] for name in exact if index[name][0]}
+    all_registered = all(bool(index[name][0]) for name in exact)
+    if len(exact) > 1 and (not all_registered or len(english_names) != 1):
+        con.warn("Ambiguous character name. Use the exact Chinese name.")
+        rows = [(name, index[name][0] or " / ".join(sorted(proposals.get(name, ())))) for name in sorted(exact)]
+        _print_table("Matching characters", ("Chinese", "English"), rows)
+        return [], ""
+
     english = next(iter(english_names), "")
     if english:
         exact.extend(name for name, row in index.items() if row[0] == english)
-    return sorted(set(exact)), english or query
+        return sorted(set(exact)), english
+
+    # A candidate is useful for lookup but does not become a permanent name lock.
+    chinese = exact[0]
+    variants = proposals.get(chinese, set())
+    matched = next((variant for variant in sorted(variants) if variant.casefold() == folded), "")
+    if matched:
+        return [chinese], matched
+    label = character_names.labels(book_dir).get(chinese, query)
+    return [chinese], label
 
 
 def _character_query(args: list[str]) -> tuple[str, int | None]:

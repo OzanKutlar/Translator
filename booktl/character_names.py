@@ -256,8 +256,11 @@ def register_confirmed(book_dir: str, chinese: str, english: str) -> tuple[bool,
     known = {name for name, _, _, _ in knowledge.summaries(book_dir)} | set(_group(book_dir))
     if chinese not in known:
         return False, "No recorded character with that exact Chinese name."
-    # An explicit user-selected mapping can associate an existing English profile.
-    action = "AssosiateChar" if english in established.values() else "AddChar"
+    # An explicitly confirmed mapping may restore an orphaned Markdown profile
+    # even when its previous Chinese-to-English mapping is missing.
+    profile_path = os.path.join(book_dir, "Characters", characters._char_filename(english))
+    existing_profile = os.path.isfile(profile_path)
+    action = "AssosiateChar" if existing_profile or english in established.values() else "AddChar"
     summary = characters.process_character_actions(book_dir, [{"action": action, "Chinese": chinese, "English": english,
                                                                "Description": "Name confirmed by the user."}])
     if summary.get("failed"):
