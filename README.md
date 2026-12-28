@@ -199,6 +199,7 @@ Pages with no readable chapter number are keyed as `page:<id>`. They can only be
 Everything typed into the console is a command, so no `/` prefix is needed (a leading `/` is still accepted). Press Tab to complete command names, and type `help` for the full list:
 - `book` — Reopen the book picker (recent books first, **＋ New book…** last).
 - `book new <name>` — Create a new book in the library and switch to it.
+- `rules` / `book rules` — Open the selected book's [Book Rules](#book-rules) menu to add, edit, enable, disable or delete custom translation instructions.
 - `goal <n|+n|none>` — Set the stop chapter (e.g. `goal 3000`, or `goal +50` for the next 50 chapters).
 - `progress` — Render current scraping and translation progress bars plus the queue line.
 - `status` — View pipeline status, pending/in-flight pages, missing/failed counts, goal progress, and metrics.
@@ -301,6 +302,7 @@ Only problems get a ⚠, and they are grouped: one Term drift line per batch (up
 - `_qa/backups/review/ch_000120/` — The chapter and its alignment file before each round of reviewer edits (used by `review undo`).
 - `_qa/review.jsonl` — Every reviewer edit: applied, rejected (with the reason) or undone.
 - `Style.md` — The book's own style choices and phrase caps (optional).
+- `BookRules.json` — Persistent, user-defined translation and formatting instructions, with individual enable/disable states (optional).
 - `_qa/audit/audit_<time>.md` — Findings saved by `audit.py`, exactly as they were piped to combineCopy.
 
 ### Translation Approach
@@ -309,13 +311,42 @@ The model translates the author's meaning rather than word for word, so clumsy, 
 
 The author's style is kept:
 
-- Paragraph breaks stay 1:1 with the source; short paragraphs are never merged.
+- By default, paragraph breaks stay 1:1 with the source; source paragraphs are never merged. Active Book Rules may split an English block into smaller paragraphs while preserving its source alignment.
 - Tone, register, pacing, tense, point of view and level of description stay the same, with no added flourishes or explanations.
 - Characteristic repetition, catchphrases and every character's voice are preserved. Only the author's clumsiness is fixed, never a character's.
 - Nothing is omitted or summarized, and the author's plot or continuity mistakes are translated as written (with a TN if they would confuse readers).
 - Puns and cultural references get a `*` and a TN, and locked terms and names always take priority over fluency.
 
-The 1:1 paragraph rule also keeps the term-drift check and the prior-usage excerpts accurate, because both rely on the English text lining up with the raw page. Edit the `TRANSLATION APPROACH` section of `SYSTEM_PROMPT` in `booktl/prompts.py` to adjust it.
+Source paragraph alignment keeps the term-drift check and the prior-usage excerpts accurate, because both rely on the English text lining up with the raw page. Book Rules can change the formatting of the English text without removing its source alignment.
+
+### Book Rules
+
+Type `rules` (or `book rules`) to manage custom translation instructions for the currently selected book. Select **＋ Add rule…** to create an instruction, or select an existing rule to edit, enable, disable or delete it.
+
+For example:
+
+- The author writes paragraphs that are too long. Split any paragraph longer than three sentences into smaller paragraphs, without omitting content.
+- Format all System Interface texts, status screens and notifications as Markdown tables.
+- Use italics for internal thoughts, rather than quotation marks.
+- Match the original strength of profanity without softening or intensifying it.
+
+Rules are stored in the selected book's `BookRules.json` and loaded automatically after a restart. Different books can have completely different rules. Disabled rules are retained but are not sent to the model.
+
+Active rules are included in translation, manual export, scouting, paragraph repair and reviewer prompts. They take precedence over conflicting default formatting preferences and `Style.md` preferences, but cannot change locked terminology, character names, source meaning, alignment requirements or the response schema.
+
+For consistency across concurrent workers, finish pending translations, manual sessions and reviews before saving rule changes. New rules apply to future processing; previously translated chapters are not automatically rewritten. The reviewer respects Book Rules when a chapter is selected for review. Use `review <chapters>` to explicitly review existing chapters, or `review all on` to review every newly translated chapter when a reviewer model is configured.
+
+Rule compliance is model-driven. Arbitrary natural-language rules are not checked by a deterministic validator.
+
+Rule-driven paragraph splitting uses a temporary continuation marker (`⟦+⟧`):
+
+    ⟦12⟧ First English paragraph belonging to source paragraph 12.
+
+    ⟦+⟧ Second English paragraph belonging to the same source paragraph.
+
+    ⟦13⟧ The next source paragraph.
+
+Both markers are removed from the saved Markdown. The two English paragraphs belonging to source paragraph 12 remain together in its alignment record. Markdown tables retain their normal row structure.
 
 ### Paragraph Markers
 

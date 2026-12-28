@@ -71,6 +71,23 @@ class EditTests(BookCase):
         self.assertEqual(en[2], "Li Si looked up.")
         self.assertTrue(os.path.isfile(result.backup))
 
+    def test_rule_edit_preserves_all_split_paragraphs_in_alignment(self):
+        edit = _edit("Zhang San walked in.", "Zhang San walked\n\nin.", "rule")
+        result = edits.apply_chapter(self.book, self._source(), [edit])
+        self.assertEqual(len(result.applied), 1)
+        _zh, en = segments.alignment_texts(segments.load_alignment(self.book, 5))
+        self.assertEqual(en[1], "Zhang San walked\n\nin.")
+        self.assertIn("Zhang San walked\n\nin.", _read(self.md_path))
+
+    def test_insert_missing_block_with_continuation(self):
+        edit = _edit("(TN: A note.)", "(TN: A note.)\n\n⟦2⟧ Li Si looked up.\n\n⟦+⟧ He waited.")
+        result = edits.apply_chapter(self.book, self._source(), [edit])
+        self.assertEqual(len(result.applied), 1)
+        self.assertEqual(result.missing_after, ())
+        _zh, en = segments.alignment_texts(segments.load_alignment(self.book, 5))
+        self.assertEqual(en[2], "Li Si looked up.\n\nHe waited.")
+        self.assertNotIn("⟦", _read(self.md_path))
+
     def test_undo_restores_file_and_alignment(self):
         edits.apply_chapter(self.book, self._source(), [_edit(**INSERT)])
         ok, _msg = edits.undo_review(self.book, 5, self.md_path)

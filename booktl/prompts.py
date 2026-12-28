@@ -1,6 +1,6 @@
 """System prompt definitions and message building logic."""
 
-from . import arcs, characters, glossary, style
+from . import arcs, characters, glossary, rules, style
 from .parsing import format_chapter_ranges
 
 MAX_NOTE_PAGES = 100   # pages listed one by one in the chapter note
@@ -21,9 +21,11 @@ SYSTEM_PROMPT = (
     "  - resolve unclear pronouns or subjects when the context makes the intended meaning clear;\n"
     "  - split or join sentences WITHIN a paragraph when the Chinese sentence structure does not work in English.\n\n"
 
-    "You MUST NOT change the author's style. In particular:\n"
+    "Preserve the author's style unless an explicit BOOK RULE requires a different stylistic or formatting choice. "
+    "By default:\n"
     "  - Keep every paragraph break exactly as in the source: one English paragraph per Chinese paragraph. "
-    "Never merge short paragraphs; one-line paragraphs are part of the style.\n"
+    "Never merge short paragraphs; one-line paragraphs are part of the style. An active BOOK RULE may require "
+    "splitting a source paragraph into smaller English paragraphs using ⟦+⟧ continuation markers.\n"
     "  - Keep the author's tone, register, pacing, tense, point of view and level of description. "
     "Do not add adjectives, imagery, flourishes or explanations to the chapter text that are not in the "
     "source, and do not make the prose more literary than the original. Explanations belong in Translator's "
@@ -32,7 +34,8 @@ SYSTEM_PROMPT = (
     "Remove repetition only when it is plainly an editing slip.\n"
     "  - Keep each character's voice. A character who speaks crudely, pompously, childishly, in dialect or in "
     "broken speech must still sound that way. Fix only the AUTHOR's clumsiness, never a character's.\n"
-    "  - Keep system messages, notifications and status screens in their original format and tone.\n"
+    "  - Keep system messages, notifications and status screens in their original format and tone, "
+    "unless a BOOK RULE specifies a different presentation, such as Markdown tables.\n"
     "  - Do not omit, summarize or condense anything. Every event, line of dialogue, thought and detail "
     "must appear in the translation.\n"
     "  - Do not correct the author's plot, continuity or factual mistakes (a wrong name, a wrong number, "
@@ -53,16 +56,20 @@ SYSTEM_PROMPT = (
 
     "=== PARAGRAPH MARKERS ===\n"
     "Every paragraph of every page starts with a marker such as ⟦12⟧; ⟦0⟧ marks the chapter title line.\n"
-    "  - Start every English paragraph with the marker of the Chinese paragraph it translates, "
+    "  - Start every source-aligned English block with the marker of the Chinese paragraph it translates, "
     "exactly as given, followed by a space: ⟦12⟧ Li Yao looked up.\n"
     "  - ⟦0⟧ becomes the chapter heading: ⟦0⟧ # Chapter X: Title. If a page has no ⟦0⟧, "
     "start the chapter with the heading anyway, without a marker.\n"
-    "  - Translate every marked paragraph, in order. Never merge two marked paragraphs, never split one "
-    "into two marked paragraphs, and never invent or repeat a marker.\n"
+    "  - Translate every marked source paragraph, in order. Never merge two source markers, "
+    "and never invent or repeat a numeric marker. When a BOOK RULE requires an extra English paragraph "
+    "inside the same source block, separate it with a blank line and start it with ⟦+⟧. "
+    "For example: ⟦12⟧ First paragraph.\\n\\n⟦+⟧ Second paragraph. "
+    "Both belong to source marker 12. Do not use ⟦+⟧ unless a BOOK RULE calls for the split.\n"
     "  - If a marked paragraph must not be translated (an author's note, a site notice or a book recommendation "
     "that slipped through), write its marker followed by [SKIP: reason], e.g. "
     "⟦31⟧ [SKIP: author's note about the update schedule]. Never leave a paragraph out without this declaration.\n"
-    "  - The next-chapter wikilink is the only line without a marker. Translator's Notes never go in the text "
+    "  - The next-chapter wikilink is the only unmarked standalone block. Lines continuing a marked block, "
+    "including the rows of a Markdown table, do not need additional markers. Translator's Notes never go in the text "
     "(see TRANSLATOR'S NOTES).\n"
     "  - Text under a line reading [After the chapter, not for translation] is shown only as evidence for "
     "ARC / VOLUME ENDINGS. Never translate it and never put a marker on it.\n"
@@ -381,7 +388,8 @@ NO_PRIOR_USAGE_FOLLOWUP = (
 
 TRANSLATE_NOW = (
     "Now translate the pages from my previous message, following the system instructions exactly. "
-    "Start every paragraph with its ⟦n⟧ marker, and declare any paragraph you leave out with [SKIP: reason]. "
+    "Start every source-aligned block with its ⟦n⟧ marker, apply any BOOK RULES including ⟦+⟧ "
+    "continuations where required, and declare any paragraph you leave out with [SKIP: reason]. "
     "Put Translator's Notes in each chapter's \"notes\" list, never in the text. "
     "Add a \"culture\" or \"pun\" note for every idiom, proverb, allusion, quoted line or joke whose meaning or "
     "image the English alone would lose, with a * in the text right after what each note explains. "
@@ -412,6 +420,9 @@ def _context_blocks(book_dir: str, pages_text: str, prior_usage: str = "") -> li
             "=== STYLE GUIDE ===\nThis book's own style choices. Follow them; they never override locked terms "
             f"or character names.\n\n{guide}\n=== END STYLE GUIDE ==="
         )
+    book_rules = rules.prompt_block(book_dir)
+    if book_rules:
+        blocks.append(book_rules)
     recorded_arcs = arcs.get_arcs_summary(book_dir)
     if recorded_arcs:
         blocks.append(f"=== RECORDED ARC/VOLUME ENDINGS ===\n{recorded_arcs}\n=== END RECORDED ARC/VOLUME ENDINGS ===")
@@ -588,8 +599,10 @@ REPAIR_TURN = (
     "The neighbours show the Chinese and the English already written; they are context only, so do not "
     "translate them again.\n"
     "Translate every missing paragraph so it fits between its neighbours, following the system instructions, "
-    "the LOCKED TERMS and the known character names. If a missing paragraph must not be translated, "
-    "give [SKIP: reason] as its text.\n\n"
+    "the LOCKED TERMS, known character names and BOOK RULES. If a missing source paragraph requires "
+    "multiple English paragraphs, separate them with blank lines inside its text field. Do not add numeric "
+    "or continuation markers to that field; the application supplies them. Preserve Markdown table rows "
+    "with ordinary newlines. If a missing paragraph must not be translated, give [SKIP: reason] as its text.\n\n"
     "RESPONSE FORMAT FOR THIS REPLY - respond with ONLY a valid JSON object. No preamble, no explanation, "
     "no markdown code fences.\n"
     '{"paragraphs": [{"chapterNo": "Chapter 812", "id": 14, "text": "The English paragraph, without its marker"}], '

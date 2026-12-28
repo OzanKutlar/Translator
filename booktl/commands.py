@@ -10,7 +10,7 @@ from . import console as con
 from . import glossary
 from . import storage
 from . import termlookup
-from . import qalog, style, termlint, termrename
+from . import menu, qalog, rules, style, termlint, termrename
 from .client import ApiClient
 from .config import Config, ConfigError
 from .library import ask_reopen, create_book, open_url, select_book
@@ -65,6 +65,8 @@ HELP_ROWS = (
     ("jsonmode <auto|on|off>", "Configure JSON formatting parameter handling."),
     ("book", "Switch target book. Recently translated books are listed first; the last row creates a new book."),
     ("book new <name>", "Create a new book folder in the library and switch to it."),
+    ("rules", "Manage the selected book's translation rules: add, edit, enable, disable and delete."),
+    ("book rules", "Open Book Rules for the currently selected book."),
     ("goal <n|+n|none>", "Set or clear the stop chapter. With a goal the scraper runs until the goal; without one it waits at 4 x batch size pending pages."),
     ("progress", "Display current scraping and translation progress bars."),
     ("pending [all]", "List pending chapters and in-flight batches; 'all' lists every page (aliases: buffer, queue)."),
@@ -410,7 +412,10 @@ def _book_new(ctx: ReplContext, args: list[str]) -> None:
 
 
 def cmd_book(ctx: ReplContext, args: list[str]) -> None:
-    """book -> picker (with a new-book row); book new <name> -> create and switch."""
+    """book -> picker; book new <name> -> create; book rules -> manage rules."""
+    if args and args[0].lower() == "rules":
+        cmd_rules(ctx, args[1:])
+        return
     if args and args[0].lower() == "new":
         _book_new(ctx, args[1:])
         return
@@ -1009,6 +1014,120 @@ def cmd_style(ctx: ReplContext, args: list[str]) -> None:
         con.warn(escape(STYLE_USAGE))
 
 
+MAX_RULE_MENU_ITERATIONS = 1000
+RULES_USAGE = "Usage: rules · book rules"
+
+
+def _rules_input(prompt: str) -> str | None:
+    try:
+        return con.console.input(escape(prompt)).strip()
+    except (KeyboardInterrupt, EOFError):
+        return None
+
+
+def _rules_choose(title: str, options: list[str]) -> int | None:
+    try:
+        return menu.select_option(title, options)
+    except menu.MenuUnavailable:
+        con.rule(escape(title))
+        for index, option in enumerate(options, start=1):
+            con.console.print(f"  {index}. {escape(option)}")
+        for _ in range(5):
+            answer = _rules_input("Choose a number (Enter to go back): ")
+            if not answer:
+                return None
+            if answer.isascii() and answer.isdecimal() and len(answer) <= 4:
+                index = int(answer) - 1
+                if 0 <= index < len(options):
+                    return index
+            con.warn("Invalid selection.")
+        return None
+
+
+def _rules_label(rule: rules.BookRule) -> str:
+    state = "Enabled" if rule.enabled else "Disabled"
+    preview = " ".join(rule.text.split())
+    if len(preview) > 100:
+        preview = preview[:99] + "…"
+    return f"[{state}] {preview}"
+
+
+def _rules_edit(items: list, index: int) -> list:
+    rule = items[index]
+    con.panel(escape(rule.text), title="Book Rule", style="cyan")
+    action = _rules_choose("Manage rule", [
+        "Edit instruction",
+        "Disable rule" if rule.enabled else "Enable rule",
+        "Delete rule",
+        "Back",
+    ])
+    if action == 0:
+        text = _rules_input("New instruction (Enter to cancel): ")
+        return rules.edit_rule(items, index, text) if text else items
+    if action == 1:
+        return rules.toggle_rule(items, index)
+    if action == 2:
+        confirm = _rules_choose("Delete this rule?", ["Cancel", "Delete rule"])
+        if confirm == 1:
+            return rules.delete_rule(items, index)
+    return items
+
+
+def _rules_add(items: list) -> list:
+    if len(items) >= rules.MAX_RULES:
+        con.warn(f"A book can have at most {rules.MAX_RULES} rules.")
+        return items
+    con.dim("Write an instruction in natural language. It will be sent with future translation requests.")
+    con.dim("Example: Split paragraphs longer than three sentences into smaller paragraphs.")
+    text = _rules_input("New rule (Enter to cancel): ")
+    return rules.add_rule(items, text) if text else items
+
+
+def _rules_save(ctx: ReplContext, book_dir: str, before: list, after: list) -> None:
+    if before == after:
+        return
+    with ctx.pipeline.lock:
+        if ctx.cfg.book_dir != book_dir:
+            con.warn("The selected book changed. Rules were not saved.")
+            return
+        if not ctx.pipeline.can_switch_book():
+            con.warn("Finish pending translations, manual sessions and reviews before changing Book Rules.")
+            return
+        if rules.load_rules(book_dir) != before:
+            con.warn("The rules file changed. Reopen the rule to edit its latest version.")
+            return
+        rules.save_rules(book_dir, after)
+    con.ok("Book Rules saved.")
+
+
+def cmd_rules(ctx: ReplContext, args: list[str]) -> None:
+    """Interactive per-book rule management with a numbered fallback."""
+    if args:
+        con.warn(RULES_USAGE)
+        return
+    book_dir = ctx.cfg.book_dir
+    if not book_dir:
+        con.warn("No book directory selected.")
+        return
+    for _ in range(MAX_RULE_MENU_ITERATIONS):
+        try:
+            items = rules.load_rules(book_dir)
+        except (ValueError, OSError) as error:
+            con.fail(escape(str(error)))
+            return
+        active = sum(rule.enabled for rule in items)
+        options = [_rules_label(rule) for rule in items] + ["＋ Add rule…", "Back"]
+        choice = _rules_choose(f"Book Rules · {active}/{len(items)} enabled", options)
+        if choice is None or choice == len(items) + 1:
+            return
+        try:
+            updated = _rules_add(items) if choice == len(items) else _rules_edit(items, choice)
+            _rules_save(ctx, book_dir, items, updated)
+        except (ValueError, OSError) as error:
+            con.warn(escape(str(error)))
+    con.warn("Book Rules menu closed after reaching its iteration limit.")
+
+
 REVIEW_USAGE = "Usage: review <chapters> · review all <on|off> · review undo <chapter>"
 
 
@@ -1190,6 +1309,7 @@ HANDLERS = {
     "reviewer": cmd_reviewer,
     "review": cmd_review,
     "style": cmd_style,
+    "rules": cmd_rules,
 }
 COMMAND_WORDS = tuple(sorted(set(HANDLERS) | {"quit", "retranslate", "buffer", "queue", "glossary", "grab", "clip"}))
 

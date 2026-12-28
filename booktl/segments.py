@@ -28,6 +28,7 @@ MAX_TRAILER_LINES = 20        # lines after the end marker kept as evidence for 
 MAX_LISTED_SKIPS = 5
 HEADER_SCAN_LINES = 8         # the chapter title line is looked for in the first lines only
 TITLE_ID = 0
+CONTINUATION_MARKER = "⟦+⟧"
 TRAILER_LABEL = "[After the chapter, not for translation]"
 NO_REASON = "no reason given"
 
@@ -190,20 +191,38 @@ class _ReplyParser:
     def __init__(self):
         self.out = MarkedOutput()
         self.current: int | None = None   # marker whose paragraph is still open
+        self.continuation: int | None = None  # source block eligible for an explicit ⟦+⟧
         self.last: int | None = None      # last marker accepted, for TN placement
         self.highest = -1
         self.seen: set[int] = set()
 
     def feed(self, line: str) -> None:
         text = line.strip()
-        if not text or _LINK_RE.match(text):
+        if not text:
             self.current = None
+            return
+        if _LINK_RE.match(text):
+            self.current = None
+            self.continuation = None
+            return
+        if text.startswith(CONTINUATION_MARKER):
+            self._continued(text[len(CONTINUATION_MARKER):].strip())
             return
         marked = _split_marker(text)
         if marked is not None:
             self._marked(*marked)
         else:
             self._unmarked(text)
+
+    def _continued(self, text: str) -> None:
+        marker = self.continuation
+        if marker is None or not text or marker not in self.out.paragraphs:
+            self.out.unmarked.append(f"{CONTINUATION_MARKER} {text}".rstrip())
+            self.current = None
+            self.continuation = None
+            return
+        self.out.paragraphs[marker] += "\n\n" + text
+        self.current = marker
 
     def _accept(self, marker: int) -> None:
         self.seen.add(marker)
@@ -215,6 +234,7 @@ class _ReplyParser:
     def _marked(self, marker: int, text: str) -> None:
         self.out.marked += 1
         self.current = None
+        self.continuation = None
         if marker in self.seen:
             self.out.duplicates.append(marker)
             return
@@ -227,11 +247,14 @@ class _ReplyParser:
         else:
             self.out.paragraphs[marker] = text
             self.current = marker
+            if marker != TITLE_ID:
+                self.continuation = marker
 
     def _unmarked(self, text: str) -> None:
         if _TN_RE.match(text):
             self.out.notes.append((self.last, text))
             self.current = None
+            self.continuation = None
         elif self.current is not None:
             self.out.paragraphs[self.current] += "\n" + text
         elif self.highest < 0 and _HEADING_RE.match(text):
@@ -239,6 +262,7 @@ class _ReplyParser:
             self.out.paragraphs[TITLE_ID] = text
         else:
             self.out.unmarked.append(text)
+            self.continuation = None
 
 
 def parse_marked(text) -> MarkedOutput:
@@ -284,7 +308,15 @@ def strip_markers(text) -> str:
         return ""
     kept = []
     for line in text.splitlines():
-        marked = _split_marker(line.strip())
+        stripped = line.strip()
+        if stripped.startswith(CONTINUATION_MARKER):
+            body = stripped[len(CONTINUATION_MARKER):].strip()
+            if body:
+                if kept and kept[-1].strip():
+                    kept.append("")
+                kept.append(body)
+            continue
+        marked = _split_marker(stripped)
         if marked is None:
             kept.append(line.rstrip())
         elif not _SKIP_RE.match(marked[1]):
@@ -330,13 +362,8 @@ def _anchor_line(lines: list[str], marker: int) -> int | None:
 
 
 def _paragraph_end(lines: list[str], start: int) -> int:
-    """Last line of the paragraph at start, including continuation lines and the TNs right after it."""
-    end = start
-    for index in range(start + 1, len(lines)):
-        text = lines[index].strip()
-        if not text or _is_break(text):
-            break
-        end = index
+    """Last line of the source block, including continued paragraphs and following TNs."""
+    end = _text_end(lines, start)
     for _ in range(len(lines)):
         following = _next_filled(lines, end + 1)
         if following is None or not _TN_RE.match(lines[following].strip()):
@@ -379,12 +406,29 @@ def insert_after(text, marker, block) -> str:
 
 
 def _single_paragraph(text) -> str:
-    """Text as one paragraph: a leading marker removed, blank lines dropped."""
+    """One source-aligned block, preserving separate English paragraphs via ⟦+⟧."""
     if not isinstance(text, str):
         return ""
     found = _split_marker(text.strip())
     body = found[1] if found is not None else text
-    return "\n".join(line.strip() for line in body.splitlines() if line.strip())
+    lines = []
+    paragraph_break = False
+    for raw_line in body.strip().splitlines():
+        line = raw_line.strip()
+        if not line:
+            paragraph_break = bool(lines)
+            continue
+        if line.startswith(CONTINUATION_MARKER):
+            line = line[len(CONTINUATION_MARKER):].strip()
+            paragraph_break = bool(lines)
+            if not line:
+                continue
+        if paragraph_break and lines:
+            lines.extend(["", f"{CONTINUATION_MARKER} {line}"])
+        else:
+            lines.append(line)
+        paragraph_break = False
+    return "\n".join(lines)
 
 
 def insert_paragraph(text, marker: int, paragraph) -> str:
@@ -423,13 +467,20 @@ def _marker_line(lines: list[str], marker: int) -> int | None:
 
 
 def _text_end(lines: list[str], start: int) -> int:
-    """Last line of the paragraph at start, without the notes that follow it."""
+    """Last line of a source block, including explicit continued paragraphs but not TNs."""
     end = start
+    pending_blank = False
     for index in range(start + 1, len(lines)):
         text = lines[index].strip()
-        if not text or _is_break(text):
+        if not text:
+            pending_blank = True
+            continue
+        if _is_break(text):
+            break
+        if pending_blank and not text.startswith(CONTINUATION_MARKER):
             break
         end = index
+        pending_blank = False
     return end
 
 
@@ -451,7 +502,11 @@ def ensure_star(text, marker) -> str:
         return text
     if any(STAR in line for line in lines[start:end + 1]):
         return text
-    lines[end] = lines[end].rstrip() + STAR
+    last_line = lines[end].rstrip()
+    if last_line.startswith("|") and last_line.endswith("|") and last_line.count("|") >= 2:
+        lines[end] = last_line[:-1].rstrip() + STAR + " |"
+    else:
+        lines[end] = last_line + STAR
     return "\n".join(lines)
 
 
