@@ -10,8 +10,8 @@ from . import console as con
 from . import glossary
 from . import storage
 from . import termlookup
-from . import qalog, style, termlint, termrename
-from .client import ApiClient
+from . import characters, knowledge, menu, parsing, qalog, rules, segments, style, termlint, termrename
+from .client import ApiClient, ApiError
 from .config import Config, ConfigError
 from .library import ask_reopen, create_book, open_url, select_book
 from .parsing import format_chapter_ranges
@@ -65,6 +65,13 @@ HELP_ROWS = (
     ("jsonmode <auto|on|off>", "Configure JSON formatting parameter handling."),
     ("book", "Switch target book. Recently translated books are listed first; the last row creates a new book."),
     ("book new <name>", "Create a new book folder in the library and switch to it."),
+    ("rules", "Manage the selected book's translation rules: add, edit, enable, disable and delete."),
+    ("book rules", "Open Book Rules for the currently selected book."),
+    ("characters [search]", "List known characters and their recorded knowledge."),
+    ("character <name> [--at chapter]", "Inspect character knowledge, optionally restricted to a historical chapter."),
+    ("character history <name>", "Show chronological source-supported observations for a character."),
+    ("character relationships <name>", "Show recorded relationships and supporting evidence."),
+    ("character scan <chapters>", "Extract knowledge from historical Chinese chapters using the selected model."),
     ("goal <n|+n|none>", "Set or clear the stop chapter. With a goal the scraper runs until the goal; without one it waits at 4 x batch size pending pages."),
     ("progress", "Display current scraping and translation progress bars."),
     ("pending [all]", "List pending chapters and in-flight batches; 'all' lists every page (aliases: buffer, queue)."),
@@ -85,6 +92,7 @@ HELP_ROWS = (
     ("style init", "Create a Style.md template. It sends nothing until you write outside its comments."),
     ("style check <chapters>", "Run the style check over saved chapters, e.g. style check 1200-1250. Reports only."),
     ("lookup <on|off>", "Toggle the prior-usage term lookup: a short scout call before each batch so new terms reuse earlier renderings."),
+    ('coordination <on|off|status|list>', 'Share provisional terminology and character names across concurrent translations.'),
     ("repair <on|off>", "Toggle paragraph repair: paragraphs a reply left out are asked for again (at most 2 rounds) before the chapter is saved."),
     ("reviewer [id|off]", "Pick the reviewer model (same endpoint), set it by id, or turn it off. The reviewer checks each batch and fixes problems with search/replace edits."),
     ("review <chapters>", "Review chapters now, e.g. review 120-125; runs in the background."),
@@ -230,6 +238,14 @@ def print_status(ctx: ReplContext) -> None:
     table.add_row("JSON Mode", s["json_mode"])
     table.add_row("Auto Dispatch", "[green]ON[/green]" if s["auto_dispatch"] else "[yellow]PAUSED[/yellow]")
     table.add_row("Term Lookup", "[green]ON[/green]" if s.get("term_lookup") else "[yellow]OFF[/yellow]")
+    state = '[green]ACTIVE[/green]' if s.get('coordination_active') else ('[yellow]STANDBY[/yellow]' if s.get('coordination') else 'OFF')
+    table.add_row('Coordination', state)
+    counters = s.get('counters', {})
+    table.add_row('Shared decisions', str(counters.get('shared_decisions', 0)))
+    table.add_row('Consistency corrections', str(counters.get('consistency_corrections', 0)))
+    table.add_row('Paragraph drift', str(counters.get('paragraph_drift', 0)))
+    table.add_row('Character evidence', str(counters.get('continuity_hints', 0)))
+    table.add_row('Waiting to commit', f"{s.get('waiting_commit', 0)}/{s.get('reply_buffer_limit', 0)}")
     table.add_row("Paragraph Repair", "[green]ON[/green]" if s.get("repair") else "[yellow]OFF[/yellow]")
     if s.get("reviewer"):
         scope = "every chapter" if s.get("review_all") else "flagged chapters"
@@ -368,7 +384,11 @@ def cmd_concurrency(ctx: ReplContext, args: list[str]) -> None:
 
 
 def _switch_book(ctx: ReplContext, bpath: str, bname: str) -> None:
-    ctx.cfg.set_book(bpath, bname)
+    with ctx.pipeline.lock:
+        if not ctx.pipeline.can_switch_book():
+            con.warn('Finish pending translations, manual sessions and reviews before switching books. This prevents cross-book writes.')
+            return
+        ctx.cfg.set_book(bpath, bname)
     ctx.pipeline.on_book_changed()
     con.ok(f"Switched target novel to [bold green]{escape(bname)}[/bold green]")
     pending = ctx.pipeline.queue_counts()["pending"]
@@ -397,7 +417,10 @@ def _book_new(ctx: ReplContext, args: list[str]) -> None:
 
 
 def cmd_book(ctx: ReplContext, args: list[str]) -> None:
-    """book -> picker (with a new-book row); book new <name> -> create and switch."""
+    """book -> picker; book new <name> -> create; book rules -> manage rules."""
+    if args and args[0].lower() == "rules":
+        cmd_rules(ctx, args[1:])
+        return
     if args and args[0].lower() == "new":
         _book_new(ctx, args[1:])
         return
@@ -662,6 +685,184 @@ def cmd_terms(ctx: ReplContext, args: list[str]) -> None:
         con.dim(f"Showing {MAX_TERM_ROWS} of {len(rows)} terms. Narrow it down with 'terms <search>'.")
 
 
+CHARACTER_USAGE = (
+    "Usage: character <name> [--at chapter] · character history <name> · "
+    "character relationships <name> · character scan <chapters>"
+)
+
+
+def _character_index(book_dir: str) -> dict:
+    mapping = characters.name_map(book_dir)
+    index = {chinese: [english, None, None, 0] for chinese, english in mapping.items()}
+    for chinese, first, latest, count in knowledge.summaries(book_dir):
+        index[chinese] = [mapping.get(chinese, ""), first, latest, count]
+    return index
+
+
+def cmd_characters(ctx: ReplContext, args: list[str]) -> None:
+    """List established characters and observed named entities."""
+    if not ctx.cfg.book_dir:
+        con.warn("No book directory selected.")
+        return
+    query = " ".join(args).casefold().strip()
+    index = _character_index(ctx.cfg.book_dir)
+    rows = []
+    for chinese, (english, first, latest, count) in sorted(index.items()):
+        if query and query not in chinese.casefold() and query not in english.casefold():
+            continue
+        rows.append((chinese, english or "Not registered", first or "—", latest or "—", count))
+    if not rows:
+        con.info("No matching characters. Translate more chapters or use 'character scan <chapters>'.")
+        return
+    _print_table("Characters", ("Chinese", "English", "First evidence", "Latest evidence", "Observations"), rows)
+
+
+def _character_names(book_dir: str, query: str) -> tuple[list[str], str]:
+    """Resolve Chinese names or established English names without guessing ambiguous matches."""
+    index = _character_index(book_dir)
+    folded = query.casefold()
+    exact = [chinese for chinese, row in index.items()
+             if chinese.casefold() == folded or row[0].casefold() == folded]
+    if not exact:
+        matches = [chinese for chinese, row in index.items()
+                   if folded in chinese.casefold() or folded in row[0].casefold()]
+        if len(matches) != 1:
+            if matches:
+                con.warn("Ambiguous character name. Use 'characters <search>' to choose an exact name.")
+            return [], ""
+        exact = matches
+    english_names = {index[name][0] for name in exact if index[name][0]}
+    if len(english_names) > 1:
+        con.warn("Ambiguous character identity. Enter the exact Chinese name.")
+        return [], ""
+    english = next(iter(english_names), "")
+    if english:
+        exact.extend(name for name, row in index.items() if row[0] == english)
+    return sorted(set(exact)), english or query
+
+
+def _character_query(args: list[str]) -> tuple[str, int | None]:
+    if "--at" not in args:
+        return " ".join(args).strip(), None
+    index = args.index("--at")
+    if index == 0 or index != len(args) - 2:
+        raise ValueError("Use --at followed by one positive chapter number.")
+    value = args[-1]
+    if not value.isascii() or not value.isdecimal() or len(value) > 9 or int(value) <= 0:
+        raise ValueError("Use --at followed by one positive chapter number.")
+    return " ".join(args[:index]).strip(), int(value)
+
+
+def _character_profile(book_dir: str, args: list[str], mode: str) -> None:
+    query, at = _character_query(args)
+    if not query:
+        con.warn(CHARACTER_USAGE)
+        return
+    names, english = _character_names(book_dir, query)
+    if not names:
+        con.info("No matching character knowledge found.")
+        return
+    # A historical view of one named character must not automatically expose later alias links.
+    if at is not None and query in names:
+        names = [query]
+    kind = "relationship" if mode == "relationships" else None
+    observations = knowledge.history(book_dir, names, at=at, kind=kind)
+    con.rule(escape(english))
+    if at is not None:
+        con.dim(f"Observations through Chapter {at}. Existing English name mappings are not historically versioned.")
+    else:
+        con.info(f"Known Chinese spellings: {escape(' / '.join(names))}")
+    if not observations:
+        con.info("No source-supported observations found for this selection.")
+        return
+    if mode == "profile":
+        unique = {}
+        for observation in reversed(observations):
+            key = (observation.chinese, observation.kind, observation.subject, observation.value.casefold())
+            unique.setdefault(key, observation)
+        observations = sorted(unique.values(), key=lambda observation: (-observation.chapter, observation.kind))[:25]
+    rows = [(o.chapter, o.chinese, o.kind, o.subject or "—", o.value, o.evidence) for o in observations]
+    _print_table("Character evidence", ("Chapter", "Name", "Kind", "Subject", "Observation", "Chinese evidence"), rows)
+    con.dim("Observations are model interpretations backed by matching source quotations, not independently verified facts.")
+
+
+def _scan_character_chapter(ctx: ReplContext, chapter: int, raw: str) -> knowledge.RecordResult:
+    paragraphs = list(segments.split_page(raw).body)
+    messages = knowledge.scan_messages(chapter, paragraphs)
+    label = f"Character scan: Chapter {chapter}"
+    con.sent(f"{label} sent to the selected model")
+    response, _usage = ctx.client.chat(ctx.cfg, messages, label=label)
+    payload, error = parsing.load_json_reply(response)
+    if error or not isinstance(payload, dict):
+        raise ValueError(error or "Expected a JSON object from character scan.")
+    items = payload.get("characterKnowledge")
+    if not isinstance(items, list):
+        raise ValueError("Character scan reply is missing the characterKnowledge array.")
+    return knowledge.record(ctx.cfg.book_dir, items, {chapter: paragraphs})
+
+
+def _character_scan(ctx: ReplContext, args: list[str]) -> None:
+    selection = parse_selection(args)
+    if selection.errors or not selection.chapters:
+        for error in selection.errors or ["Usage: character scan <chapters>, e.g. character scan 1-10"]:
+            con.warn(escape(error))
+        return
+    chapters = sorted(set(selection.chapters))
+    if len(chapters) > knowledge.MAX_SCAN_CHAPTERS:
+        con.warn(f"Scan at most {knowledge.MAX_SCAN_CHAPTERS} chapters per command.")
+        return
+    if ctx.cfg.dry_run or not ctx.cfg.model:
+        con.warn("Select a model and disable dry-run mode before scanning character knowledge.")
+        return
+    if not ctx.pipeline.can_switch_book():
+        con.warn("Finish pending translations, manual sessions and reviews before running a historical scan.")
+        return
+    pages, warnings = storage.find_chapter_pages(ctx.cfg.book_dir, chapters)
+    for warning in warnings[:MAX_AUDIT_WARNINGS]:
+        con.warn(escape(warning))
+    missing = [chapter for chapter in chapters if chapter not in pages]
+    if missing:
+        con.warn(f"No saved Chinese source: {escape(format_chapter_ranges(missing))}")
+    if not pages:
+        return
+    con.info(f"Scanning {len(pages)} chapter(s); up to one additional API call per chapter. Existing translations will not be modified.")
+    added = rejected = duplicates = completed = 0
+    for chapter in chapters:
+        if chapter not in pages:
+            continue
+        raw, _source = pages[chapter]
+        try:
+            result = _scan_character_chapter(ctx, chapter, raw)
+        except (ApiError, OSError, ValueError) as error:
+            con.warn(f"Chapter {chapter}: scan failed ({escape(str(error))})")
+            continue
+        except KeyboardInterrupt:
+            con.warn("Character scan interrupted. Previously saved observations have been retained.")
+            break
+        completed += 1
+        added += result.added
+        rejected += result.rejected
+        duplicates += result.duplicates
+        con.info(f"Chapter {chapter}: {result.added} added, {result.rejected} rejected, {result.duplicates} duplicate(s).")
+    con.ok(f"Character scan finished: {completed} chapter(s), {added} new observations, {duplicates} duplicate(s), {rejected} rejected.")
+
+
+def cmd_character(ctx: ReplContext, args: list[str]) -> None:
+    if not ctx.cfg.book_dir:
+        con.warn("No book directory selected.")
+        return
+    if not args:
+        cmd_characters(ctx, [])
+        return
+    sub = args[0].lower()
+    if sub == "scan":
+        _character_scan(ctx, args[1:])
+    elif sub in ("history", "relationships"):
+        _character_profile(ctx.cfg.book_dir, args[1:], sub)
+    else:
+        _character_profile(ctx.cfg.book_dir, args, "profile")
+
+
 def _print_occurrence(occ) -> None:
     if getattr(occ, "aligned", False):
         anchors = "exact aligned paragraph"
@@ -821,6 +1022,36 @@ def _terms_rename(ctx: ReplContext, args: list[str]) -> None:
     _print_rename_result(result)
 
 
+def cmd_coordination(ctx: ReplContext, args: list[str]) -> None:
+    mode = args[0].lower() if args else 'status'
+    if mode not in ('on', 'off', 'status', 'list'):
+        con.warn('Usage: coordination <on|off|status|list>')
+        return
+    if mode in ('on', 'off'):
+        with ctx.pipeline.lock:
+            if ctx.pipeline.queue_counts()['in_flight_batches']:
+                con.warn('Let active batches finish before changing coordination mode.')
+                return
+            ctx.cfg.coordination = mode == 'on'
+        con.ok(f'Coordination {mode}.')
+    if not ctx.cfg.coordination:
+        con.info('Coordination disabled.')
+        return
+    if not ctx.pipeline.coordination_enabled():
+        con.info('Coordination on standby. It activates with concurrency above 1 and lookup on, outside dry runs.')
+        return
+    rows = ctx.pipeline.coordination_view()
+    counts = ctx.pipeline.queue_counts()
+    con.info(f"Coordination active · {len(rows)} registered batch(es) · {counts.get('waiting_commit', 0)}/{counts.get('reply_buffer_limit', 0)} buffered replies")
+    for batch, published, choices in rows:
+        provisional = [item for item in choices if item.batch]
+        state = 'published' if published else 'scouting'
+        con.dim(f'Batch #{batch}: {state} · {len(provisional)} provisional decisions')
+        if mode == 'list':
+            for item in provisional:
+                con.dim(escape(f'  {item.chinese} → {item.english} ({item.kind}, batch #{item.batch})'))
+
+
 def cmd_lookup(ctx: ReplContext, args: list[str]) -> None:
     """lookup on|off -> toggle the term-scout call and prior-usage lookup before each batch."""
     if not args or args[0].lower() not in ("on", "off"):
@@ -964,6 +1195,120 @@ def cmd_style(ctx: ReplContext, args: list[str]) -> None:
         _style_check(ctx.cfg.book_dir, args[1:])
     else:
         con.warn(escape(STYLE_USAGE))
+
+
+MAX_RULE_MENU_ITERATIONS = 1000
+RULES_USAGE = "Usage: rules · book rules"
+
+
+def _rules_input(prompt: str) -> str | None:
+    try:
+        return con.console.input(escape(prompt)).strip()
+    except (KeyboardInterrupt, EOFError):
+        return None
+
+
+def _rules_choose(title: str, options: list[str]) -> int | None:
+    try:
+        return menu.select_option(title, options)
+    except menu.MenuUnavailable:
+        con.rule(escape(title))
+        for index, option in enumerate(options, start=1):
+            con.console.print(f"  {index}. {escape(option)}")
+        for _ in range(5):
+            answer = _rules_input("Choose a number (Enter to go back): ")
+            if not answer:
+                return None
+            if answer.isascii() and answer.isdecimal() and len(answer) <= 4:
+                index = int(answer) - 1
+                if 0 <= index < len(options):
+                    return index
+            con.warn("Invalid selection.")
+        return None
+
+
+def _rules_label(rule: rules.BookRule) -> str:
+    state = "Enabled" if rule.enabled else "Disabled"
+    preview = " ".join(rule.text.split())
+    if len(preview) > 100:
+        preview = preview[:99] + "…"
+    return f"[{state}] {preview}"
+
+
+def _rules_edit(items: list, index: int) -> list:
+    rule = items[index]
+    con.panel(escape(rule.text), title="Book Rule", style="cyan")
+    action = _rules_choose("Manage rule", [
+        "Edit instruction",
+        "Disable rule" if rule.enabled else "Enable rule",
+        "Delete rule",
+        "Back",
+    ])
+    if action == 0:
+        text = _rules_input("New instruction (Enter to cancel): ")
+        return rules.edit_rule(items, index, text) if text else items
+    if action == 1:
+        return rules.toggle_rule(items, index)
+    if action == 2:
+        confirm = _rules_choose("Delete this rule?", ["Cancel", "Delete rule"])
+        if confirm == 1:
+            return rules.delete_rule(items, index)
+    return items
+
+
+def _rules_add(items: list) -> list:
+    if len(items) >= rules.MAX_RULES:
+        con.warn(f"A book can have at most {rules.MAX_RULES} rules.")
+        return items
+    con.dim("Write an instruction in natural language. It will be sent with future translation requests.")
+    con.dim("Example: Split paragraphs longer than three sentences into smaller paragraphs.")
+    text = _rules_input("New rule (Enter to cancel): ")
+    return rules.add_rule(items, text) if text else items
+
+
+def _rules_save(ctx: ReplContext, book_dir: str, before: list, after: list) -> None:
+    if before == after:
+        return
+    with ctx.pipeline.lock:
+        if ctx.cfg.book_dir != book_dir:
+            con.warn("The selected book changed. Rules were not saved.")
+            return
+        if not ctx.pipeline.can_switch_book():
+            con.warn("Finish pending translations, manual sessions and reviews before changing Book Rules.")
+            return
+        if rules.load_rules(book_dir) != before:
+            con.warn("The rules file changed. Reopen the rule to edit its latest version.")
+            return
+        rules.save_rules(book_dir, after)
+    con.ok("Book Rules saved.")
+
+
+def cmd_rules(ctx: ReplContext, args: list[str]) -> None:
+    """Interactive per-book rule management with a numbered fallback."""
+    if args:
+        con.warn(RULES_USAGE)
+        return
+    book_dir = ctx.cfg.book_dir
+    if not book_dir:
+        con.warn("No book directory selected.")
+        return
+    for _ in range(MAX_RULE_MENU_ITERATIONS):
+        try:
+            items = rules.load_rules(book_dir)
+        except (ValueError, OSError) as error:
+            con.fail(escape(str(error)))
+            return
+        active = sum(rule.enabled for rule in items)
+        options = [_rules_label(rule) for rule in items] + ["＋ Add rule…", "Back"]
+        choice = _rules_choose(f"Book Rules · {active}/{len(items)} enabled", options)
+        if choice is None or choice == len(items) + 1:
+            return
+        try:
+            updated = _rules_add(items) if choice == len(items) else _rules_edit(items, choice)
+            _rules_save(ctx, book_dir, items, updated)
+        except (ValueError, OSError) as error:
+            con.warn(escape(str(error)))
+    con.warn("Book Rules menu closed after reaching its iteration limit.")
 
 
 REVIEW_USAGE = "Usage: review <chapters> · review all <on|off> · review undo <chapter>"
@@ -1141,11 +1486,15 @@ HANDLERS = {
     "terms": cmd_terms,
     "term": cmd_term,
     "lookup": cmd_lookup,
+    "coordination": cmd_coordination,
     "repair": cmd_repair,
     "qa": cmd_qa,
     "reviewer": cmd_reviewer,
     "review": cmd_review,
     "style": cmd_style,
+    "rules": cmd_rules,
+    "characters": cmd_characters,
+    "character": cmd_character,
 }
 COMMAND_WORDS = tuple(sorted(set(HANDLERS) | {"quit", "retranslate", "buffer", "queue", "glossary", "grab", "clip"}))
 

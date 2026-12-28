@@ -106,6 +106,50 @@ class ParseTests(unittest.TestCase):
         out = segments.parse_marked("⟦1⟧ First line\nsecond line\n\n⟦2⟧ Next")
         self.assertEqual(out.paragraphs[1], "First line\nsecond line")
 
+    def test_explicit_continuation_preserves_source_alignment(self):
+        text = "⟦1⟧ First paragraph.\n\n⟦+⟧ Second paragraph.\n\n⟦2⟧ Next source block."
+        parsed = segments.parse_marked(text)
+        self.assertEqual(parsed.paragraphs[1], "First paragraph.\n\nSecond paragraph.")
+        self.assertEqual(parsed.paragraphs[2], "Next source block.")
+        self.assertEqual(segments.check_anchors((1, 2), parsed), [])
+        self.assertEqual(segments.strip_markers(text), "First paragraph.\n\nSecond paragraph.\n\nNext source block.")
+
+    def test_continuation_without_source_is_reported(self):
+        parsed = segments.parse_marked("⟦+⟧ Orphaned text.\n\n⟦1⟧ A.")
+        self.assertEqual(parsed.paragraphs[1], "A.")
+        self.assertEqual(len(parsed.unmarked), 1)
+
+    def test_continuation_after_note_is_reported(self):
+        parsed = segments.parse_marked("⟦1⟧ A.\n\n(TN: Note.)\n\n⟦+⟧ Orphan.")
+        self.assertEqual(parsed.paragraphs[1], "A.")
+        self.assertEqual(len(parsed.unmarked), 1)
+
+    def test_insert_note_after_entire_source_block(self):
+        text = "⟦1⟧ First.\n\n⟦+⟧ Second.\n\n⟦2⟧ Next."
+        updated = segments.insert_after(text, 1, "(TN: Note.)")
+        self.assertLess(updated.index("Second."), updated.index("(TN: Note.)"))
+        self.assertLess(updated.index("(TN: Note.)"), updated.index("Next."))
+
+    def test_insert_repair_preserves_blank_lines(self):
+        text = "⟦1⟧ A.\n\n⟦3⟧ C."
+        repaired = segments.insert_paragraph(text, 2, "First part.\n\nSecond part.")
+        parsed = segments.parse_marked(repaired)
+        self.assertEqual(parsed.paragraphs[2], "First part.\n\nSecond part.")
+        self.assertEqual(segments.check_anchors((1, 2, 3), parsed), [])
+
+    def test_markdown_table_keeps_alignment_and_formatting(self):
+        table = "| Stat | Value |\n| --- | --- |\n| Strength | 15 |"
+        text = f"⟦1⟧ {table}\n\n⟦2⟧ He smiled."
+        parsed = segments.parse_marked(text)
+        self.assertEqual(parsed.paragraphs[1], table)
+        self.assertEqual(segments.check_anchors((1, 2), parsed), [])
+        self.assertEqual(segments.strip_markers(text), table + "\n\nHe smiled.")
+
+    def test_star_is_placed_inside_table(self):
+        text = "⟦1⟧ | Stat | Value |\n| --- | --- |\n| Strength | 15 |"
+        updated = segments.ensure_star(text, 1)
+        self.assertTrue(updated.endswith("| Strength | 15* |"))
+
     def test_problems_are_reported(self):
         reply = "⟦0⟧ # T\n\n⟦2⟧ B\n\n⟦1⟧ A\n\n⟦1⟧ A again\n\n⟦9⟧ Z\n\nStray paragraph."
         kinds = {f.kind: f for f in self._check(reply)}

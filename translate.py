@@ -69,6 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--dry-run", action="store_true", help="Build prompts without calling LLM endpoint")
         p.add_argument("--save-raw", action="store_true", help="Save raw LLM output to _raw/ folder")
         p.add_argument("--no-term-lookup", action="store_true", help="Skip the term-scout call and prior-usage lookup before each batch")
+        p.add_argument('--no-coordination', action='store_true', help='Disable shared decisions between concurrent translation batches')
         p.add_argument("--no-repair", action="store_true", help="Save chapters with missing paragraphs as Incomplete instead of asking for them again")
         p.add_argument("--reviewer-model", help="Model that reviews saved chapters ('off' for none); skips the reviewer picker")
         p.add_argument("--review-all", action="store_true", help="Review every chapter, not only chapters the checks flagged")

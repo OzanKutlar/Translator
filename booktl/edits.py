@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 from . import characters, glossary, parsing, qa, qalog, segments
 
-EDIT_KINDS = ("omission", "addition", "mistranslation", "name", "term", "voice", "grammar")
+EDIT_KINDS = ("omission", "addition", "mistranslation", "name", "term", "voice", "grammar", "rule")
 MAX_EDITS_PER_REPLY = 60
 MAX_PAIRS_PER_EDIT = 10
 MAX_SEARCH_CHARS = 3_000
@@ -134,8 +134,10 @@ def _notes(data) -> list:
     return notes
 
 
-def load_source(book_dir: str, chapter: int, md_path) -> tuple[ChapterSource | None, str]:
-    """The saved chapter with its alignment, or its raw page when it has none. Returns (source, error)."""
+def load_source(
+    book_dir: str, chapter: int, md_path, *, allow_missing_raw: bool = False
+) -> tuple[ChapterSource | None, str]:
+    """Load a saved chapter. With allow_missing_raw, use English alone when the raw is absent."""
     if not md_path:
         return None, f"Chapter {chapter}: no translated file"
     try:
@@ -143,15 +145,18 @@ def load_source(book_dir: str, chapter: int, md_path) -> tuple[ChapterSource | N
     except (OSError, ValueError) as e:
         return None, f"Chapter {chapter}: could not read the translation ({e})"
     data = segments.load_alignment(book_dir, chapter)
+    if data is None or allow_missing_raw:
+        try:
+            page = storage_page(book_dir, chapter)
+        except (OSError, ValueError) as e:
+            return None, f"Chapter {chapter}: could not read the raw page ({e})"
+        if allow_missing_raw and (not page or not page.strip()):
+            return ChapterSource(chapter, md_path, text, [], {}), ""
+        if not page:
+            return None, f"Chapter {chapter}: no raw page to compare with"
     if data is not None:
         zh, en = segments.alignment_texts(data)
         return ChapterSource(chapter, md_path, text, zh, en, _skips(data), _notes(data), True), ""
-    try:
-        page = storage_page(book_dir, chapter)
-    except (OSError, ValueError) as e:
-        return None, f"Chapter {chapter}: could not read the raw page ({e})"
-    if not page:
-        return None, f"Chapter {chapter}: no raw page to compare with"
     return ChapterSource(chapter, md_path, text, segments.clean_raw(page), {}), ""
 
 
@@ -239,7 +244,19 @@ def _split_inserted(replace: str, missing: set) -> tuple[str, dict, str]:
     if "⟦" not in replace:
         return replace, {}, ""
     lines, inserted, current = [], {}, None
+    continuation = None
     for line in replace.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith(segments.CONTINUATION_MARKER):
+            body = stripped[len(segments.CONTINUATION_MARKER):].strip()
+            if continuation is None or not body or "⟦" in body:
+                return "", {}, "a continuation must belong to an inserted source block"
+            inserted[continuation] += "\n\n" + body
+            current = continuation
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines.append(body)
+            continue
         match = _MARKER_LINE_RE.match(line)
         if match:
             marker, body = int(match.group(1)), match.group(2).strip()
@@ -248,14 +265,17 @@ def _split_inserted(replace: str, missing: set) -> tuple[str, dict, str]:
             if not body:
                 return "", {}, f"⟦{marker}⟧ has no text"
             inserted[marker], current = body, marker
+            continuation = marker
             lines.append(body)
             continue
         if "⟦" in line:
             return "", {}, "a ⟦n⟧ marker may only start an inserted paragraph"
-        if current is not None and line.strip():
-            inserted[current] += "\n" + line.strip()
+        if current is not None and stripped and not _TN_LINE_RE.match(stripped):
+            inserted[current] += "\n" + stripped
         else:
             current = None
+            if stripped:
+                continuation = None
         lines.append(line)
     return "\n".join(lines), inserted, ""
 
@@ -273,7 +293,15 @@ def _apply_pair(text: str, pair: Pair, missing: set, inserted: dict) -> tuple[st
     if problem:
         return text, problem, ()
     inserted.update(new_paragraphs)
-    return text.replace(pair.search, replace, 1), "", (pair.search, replace)
+    alignment_replace = replace
+    if new_paragraphs:
+        prefix = []
+        for line in pair.replace.split("\n"):
+            if _MARKER_LINE_RE.match(line):
+                break
+            prefix.append(line)
+        alignment_replace = "\n".join(prefix).rstrip()
+    return text.replace(pair.search, replace, 1), "", (pair.search, alignment_replace)
 
 
 def _guard(before: str, after: str, names: list, tns: list) -> str:
@@ -330,7 +358,7 @@ def _update_alignment(book_dir: str, source: ChapterSource, changes: list, inser
     for search, replace in changes:
         for key in list(en):
             if isinstance(en[key], str) and search in en[key]:
-                en[key] = en[key].replace(search, replace, 1).split("\n\n")[0].strip()
+                en[key] = en[key].replace(search, replace, 1).strip()
                 break
     for marker, paragraph in inserted.items():
         en[str(marker)] = paragraph

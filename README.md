@@ -127,6 +127,52 @@ The scraper sends the address of every page along with its content, and the late
 
 This needs `bookContent.js` 2.4 or later.
 
+## Coordinated Parallel Translation
+
+Set `concurrency 3` or `concurrency 4` to translate several batches simultaneously. Coordination activates automatically when concurrency exceeds one and prior-usage lookup is enabled.
+
+```text
+batch 10
+concurrency 4
+coordination on
+coordination status
+```
+
+Each worker scouts its own pages. The scouts run concurrently and propose new glossary terms, character names and recurring conventions. The coordinator publishes decisions in dispatch order and supplies relevant decisions to later workers, including terms their own scouts missed.
+
+Existing glossary entries and character names take precedence. When historical excerpts need interpretation, a later batch containing the same candidate waits for the earlier batch to resolve it. Temporary proposals stay in memory. They do not immediately modify the permanent glossary.
+
+Translation calls retain their scout conversation prefix. A short excerpt from the preceding raw chapter is included when available for speaker and narrative continuity. The excerpt is reference material only.
+
+Before saving, competing registrations are checked against the coordinated decisions and current book data. An unambiguous competing rendering can be corrected locally in its matching marked paragraph. Ambiguous cases are reported and left for review. The optional reviewer remains available.
+
+Completed batches commit in dispatch order. An early result can enter a bounded in-memory buffer, allowing its worker to begin another batch. The buffer normally holds up to the configured concurrency, with a minimum capacity of two replies. When the buffer is full, workers apply backpressure until earlier requests finish. Failed and cancelled batches release their position.
+
+### Character continuity
+
+The coordinated scout may report observations about pronouns, recurring speech, forms of address, relationships and aliases. Observations require a chapter number and an exact quotation containing the character's Chinese name. Only observations from strictly earlier chapters are supplied to another batch. Observations are advisory and remain in memory for the current book session. They do not independently alter character files or establish aliases. Quotation matching verifies that the cited text exists. The meaning of a model's interpretation may still require review.
+
+### Paragraph-level terminology checks
+
+After a translation returns, the coordinator compares proposed registrations and scout alternatives against applicable established renderings. An exact competing phrase may be corrected when it occurs unambiguously in an aligned paragraph containing the source term. The checker avoids broad replacements, ambiguous repeated occurrences and unrelated paragraphs. Unresolved differences are reported with chapter and paragraph identifiers. A report is a lead for inspection because legitimate paraphrases can also trigger it.
+
+### Performance and diagnostics
+
+No additional model call is required for routine coordination. The expanded scout can consume more tokens. `status` shows shared decisions, character evidence, local corrections, paragraph discrepancies and completed replies waiting to commit. `coordination list` shows the active provisional decisions.
+
+For a new endpoint, begin with `batch 5` and `concurrency 2`. Increase concurrency after checking that the endpoint accepts simultaneous requests and the chapter output remains complete. A large batch combined with high concurrency can increase endpoint load, token consumption and memory use.
+
+- `coordination on` enables shared decisions.
+- `coordination off` restores independent translation decisions.
+- `coordination status` displays active coordination work.
+- `coordination list` displays provisional names and terms.
+- `--no-coordination` or `TL_COORDINATION=off` disables coordination at startup.
+- `lookup off` leaves coordination on standby once outstanding coordinated work has completed.
+
+Change coordination mode after active batches finish. Book switching is blocked while pages, manual sessions or active translation and review work remain associated with the current book.
+
+Coordination works within one running Translator process. Running separate Translator processes against the same book is unsupported. The coordinator reduces terminology drift but cannot establish narrative facts absent from the source or guarantee that a model obeys every decision.
+
 ## How Pages Flow
 
 Every scraped page goes into one **pending pool**. Batches are not formed in advance: a worker cuts a batch from the front of the pool only when it is free to send one, using the batch size set at that moment. Running `batch 5` therefore applies to the very next batch.
@@ -153,6 +199,12 @@ Pages with no readable chapter number are keyed as `page:<id>`. They can only be
 Everything typed into the console is a command, so no `/` prefix is needed (a leading `/` is still accepted). Press Tab to complete command names, and type `help` for the full list:
 - `book` — Reopen the book picker (recent books first, **＋ New book…** last).
 - `book new <name>` — Create a new book in the library and switch to it.
+- `characters [search]` — List characters and their recorded knowledge.
+- `character <name> [--at chapter]` — Display source-supported character observations, optionally restricted to a historical chapter.
+- `character history <name>` — Display the character's chronological knowledge history.
+- `character relationships <name>` — Display relationship observations and their evidence.
+- `character scan <chapters>` — Extract character knowledge from historical Chinese source chapters without modifying their translations.
+- `rules` / `book rules` — Open the selected book's [Book Rules](#book-rules) menu to add, edit, enable, disable or delete custom translation instructions.
 - `goal <n|+n|none>` — Set the stop chapter (e.g. `goal 3000`, or `goal +50` for the next 50 chapters).
 - `progress` — Render current scraping and translation progress bars plus the queue line.
 - `status` — View pipeline status, pending/in-flight pages, missing/failed counts, goal progress, and metrics.
@@ -255,6 +307,8 @@ Only problems get a ⚠, and they are grouped: one Term drift line per batch (up
 - `_qa/backups/review/ch_000120/` — The chapter and its alignment file before each round of reviewer edits (used by `review undo`).
 - `_qa/review.jsonl` — Every reviewer edit: applied, rejected (with the reason) or undone.
 - `Style.md` — The book's own style choices and phrase caps (optional).
+- `Characters/CharacterKnowledge.sqlite3` — Persistent, chapter-indexed, evidence-supported character observations. Existing character Markdown files and `Characters.json` remain intact.
+- `BookRules.json` — Persistent, user-defined translation and formatting instructions, with individual enable/disable states (optional).
 - `_qa/audit/audit_<time>.md` — Findings saved by `audit.py`, exactly as they were piped to combineCopy.
 
 ### Translation Approach
@@ -263,13 +317,83 @@ The model translates the author's meaning rather than word for word, so clumsy, 
 
 The author's style is kept:
 
-- Paragraph breaks stay 1:1 with the source; short paragraphs are never merged.
+- By default, paragraph breaks stay 1:1 with the source; source paragraphs are never merged. Active Book Rules may split an English block into smaller paragraphs while preserving its source alignment.
 - Tone, register, pacing, tense, point of view and level of description stay the same, with no added flourishes or explanations.
 - Characteristic repetition, catchphrases and every character's voice are preserved. Only the author's clumsiness is fixed, never a character's.
 - Nothing is omitted or summarized, and the author's plot or continuity mistakes are translated as written (with a TN if they would confuse readers).
 - Puns and cultural references get a `*` and a TN, and locked terms and names always take priority over fluency.
 
-The 1:1 paragraph rule also keeps the term-drift check and the prior-usage excerpts accurate, because both rely on the English text lining up with the raw page. Edit the `TRANSLATION APPROACH` section of `SYSTEM_PROMPT` in `booktl/prompts.py` to adjust it.
+Source paragraph alignment keeps the term-drift check and the prior-usage excerpts accurate, because both rely on the English text lining up with the raw page. Book Rules can change the formatting of the English text without removing its source alignment.
+
+### Book Rules
+
+Type `rules` (or `book rules`) to manage custom translation instructions for the currently selected book. Select **＋ Add rule…** to create an instruction, or select an existing rule to edit, enable, disable or delete it.
+
+For example:
+
+- The author writes paragraphs that are too long. Split any paragraph longer than three sentences into smaller paragraphs, without omitting content.
+- Format all System Interface texts, status screens and notifications as Markdown tables.
+- Use italics for internal thoughts, rather than quotation marks.
+- Match the original strength of profanity without softening or intensifying it.
+
+Rules are stored in the selected book's `BookRules.json` and loaded automatically after a restart. Different books can have completely different rules. Disabled rules are retained but are not sent to the model.
+
+Active rules are included in translation, manual export, scouting, paragraph repair and reviewer prompts. They take precedence over conflicting default formatting preferences and `Style.md` preferences, but cannot change locked terminology, character names, source meaning, alignment requirements or the response schema.
+
+For consistency across concurrent workers, finish pending translations, manual sessions and reviews before saving rule changes. New rules apply to future processing; previously translated chapters are not automatically rewritten. The reviewer respects Book Rules when a chapter is selected for review. Use `review <chapters>` to explicitly review existing chapters, or `review all on` to review every newly translated chapter when a reviewer model is configured.
+
+Rule compliance is model-driven. Arbitrary natural-language rules are not checked by a deterministic validator.
+
+Rule-driven paragraph splitting uses a temporary continuation marker (`⟦+⟧`):
+
+    ⟦12⟧ First English paragraph belonging to source paragraph 12.
+
+    ⟦+⟧ Second English paragraph belonging to the same source paragraph.
+
+    ⟦13⟧ The next source paragraph.
+
+Both markers are removed from the saved Markdown. The two English paragraphs belonging to source paragraph 12 remain together in its alignment record. Markdown tables retain their normal row structure.
+
+### Character Knowledge
+
+Translator maintains a persistent character knowledge database in addition to its established character name mappings and Markdown descriptions. During normal translation, the model returns significant character observations alongside the existing translation response. No additional API call is required for this extraction.
+
+Observations can describe identity, appearance, gender, pronouns, personality, speech, forms of address, aliases, titles, relationships, affiliations, ranks, abilities, equipment, status and significant events.
+
+Each observation contains a Chinese name, category, optional subject, English description, exact Chinese evidence and the chapter where the evidence appears. Before saving it, Translator verifies that the evidence is an exact substring of a source paragraph in the specified chapter and contains the character's name. This verifies the quotation, rather than independently proving the model's interpretation. Ambiguous interpretations and contradictory historical observations require care.
+
+The historical knowledge database is transactional and persists across restarts. Repeated identical observations within a chapter are deduplicated. Repeated facts across different chapters remain as separate historical records but are deduplicated when constructing translation context.
+
+#### Inspecting character knowledge
+
+```text
+characters
+characters Lin
+character Lin Feng
+character history Lin Feng
+character relationships Lin Feng
+character Lin Feng --at 10
+```
+
+The `--at` option restricts observations to the specified chapter and earlier chapters. Character lookup may use an established Chinese or English name. Existing English name mappings and their aliases are not historically versioned, so historical lookups using the exact Chinese spelling avoid automatic alias expansion where possible.
+
+#### Backfilling existing chapters
+
+If you have already translated the first ten chapters of a novel, enter:
+
+```text
+character scan 1-10
+```
+
+The scanner retrieves existing raw Chinese pages and makes one character extraction API call per available chapter. The scan is bounded to 100 chapters per command and uses the currently selected model. Finish pending translations, manual sessions and reviews before starting a scan.
+
+No saved English chapter, existing character Markdown file, glossary entry or alignment record is rewritten by character scanning. Duplicate observations are ignored. Missing raw chapters and invalid evidence are reported. A scan can be repeated safely.
+
+#### Historical context and spoiler protection
+
+Translation, scout, repair and reviewer prompts include only relevant character observations established before the earliest chapter being processed. If a chapter number is unknown, historical observations are omitted rather than guessing the correct timeline.
+
+Undated legacy Markdown character descriptions are preserved on disk but are not included in historical prompts. Established name spellings occurring in the supplied source are still provided to maintain name consistency. Legacy name associations, glossary entries and other pre-existing context are not versioned by this feature, so complete spoiler isolation is not guaranteed for historical books.
 
 ### Paragraph Markers
 

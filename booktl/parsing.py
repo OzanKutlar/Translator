@@ -125,6 +125,7 @@ _VALID_JSON_KEYS = [
     "candidateTerms", "ProposedEnglish",
     "notes", "afterId", "kind", "zh", "correction", "text", "paragraphs", "id",
     "sourceFixes", "continuity", "issue", "SameAs",
+    "characterKnowledge", "Kind", "Subject", "Value", "Evidence", "Chapter",
     "phase", "summary", "edits", "chapter", "search_replace", "search", "replace", "reason",
     "map", "en",
 ]
@@ -232,6 +233,7 @@ class ParsedReply:
     source_fixes: list = field(default_factory=list)   # typos the model corrected
     continuity: list = field(default_factory=list)     # author mistakes the model kept as written
     error: str | None = None
+    character_knowledge: list = field(default_factory=list)
 
 
 def parse_reply(raw_response: str) -> ParsedReply:
@@ -257,6 +259,7 @@ def parse_reply(raw_response: str) -> ParsedReply:
         term_actions=_list_field(parsed, "termActions"),
         source_fixes=_list_field(parsed, "sourceFixes"),
         continuity=_list_field(parsed, "continuity"),
+        character_knowledge=_list_field(parsed, "characterKnowledge"),
     )
 
 
@@ -296,6 +299,28 @@ def parse_scout_reply(raw_response: str) -> tuple[list[dict], str | None]:
         entry = _scout_entry(item)
         if entry is not None:
             entries.append(entry)
+    return entries, None
+
+
+def parse_coordinated_scout(raw_response: str) -> tuple[list[dict], str | None]:
+    """Read optional character and convention proposals without changing legacy scout parsing."""
+    entries, error = parse_scout_reply(raw_response)
+    if error:
+        return [], error
+    payload, error = _load_payload(raw_response)
+    if error or not isinstance(payload, dict):
+        return entries, error
+    for field_name, kind in (('candidateCharacters', 'character'), ('candidateConventions', 'convention')):
+        items = payload.get(field_name, [])
+        if not isinstance(items, list):
+            return [], f'{field_name} must be an array'
+        for item in items[:MAX_SCOUT_ENTRIES]:
+            entry = _scout_entry(item)
+            if entry and entry['ProposedEnglish']:
+                entry['Type'] = kind
+                entries.append(entry)
+            if len(entries) >= MAX_SCOUT_ENTRIES:
+                return entries[:MAX_SCOUT_ENTRIES], None
     return entries, None
 
 

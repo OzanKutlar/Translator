@@ -33,10 +33,12 @@ REVIEW_SYSTEM = (
     "  - mistranslation: English that changes the meaning (wrong subject, action or number, or a reversed meaning);\n"
     "  - name / term: a character name or locked term rendered differently from the book context;\n"
     "  - voice: a character's lines that ignore the Voice notes in the character context;\n"
-    "  - grammar: plain English errors such as \"an foreign\", a doubled word, or Chinese characters left in the English.\n\n"
+    "  - grammar: plain English errors such as \"an foreign\", a doubled word, or Chinese characters left in the English;\n"
+    "  - rule: a clear violation of an active BOOK RULE, including requested paragraph or system-interface formatting.\n\n"
     "Do NOT:\n"
     "  - rewrite for style or polish the prose. The translation keeps the author's style, tone, pacing, repetition "
-    "and paragraph breaks on purpose, even where they are plain or clumsy. If the meaning is right, leave it;\n"
+    "and paragraph breaks on purpose, even where they are plain or clumsy. Except when an active BOOK RULE "
+    "explicitly requires a change, if the meaning is right, leave it. Never undo rule-driven formatting;\n"
     "  - change Translator's Notes (TN lines), or remove a locked term or character name the Chinese contains;\n"
     "  - correct the author's own mistakes (a wrong name, a contradiction); they are translated as written on purpose;\n"
     "  - edit because of findings marked \"Information only\" (how often a phrase is used); they are context, "
@@ -45,17 +47,21 @@ REVIEW_SYSTEM = (
     "=== EDITS ===\n"
     "Every edit is an exact search/replace on the saved English chapter:\n"
     "  - \"search\" is copied character for character from an EN line you were shown (without the \"EN: \" label), "
-    "is long enough to occur only once in the chapter, and stays inside one paragraph;\n"
+    "is long enough to occur only once in the chapter, and stays inside one source-aligned English block. "
+    "A block may contain multiple paragraphs or Markdown table lines because of BOOK RULES. "
+    "Copy its newlines exactly;\n"
     "  - \"replace\" is the corrected text; keep everything you are not fixing exactly as it was;\n"
     "  - to add a missing paragraph ⟦n⟧, search for the complete EN text of the nearest earlier paragraph that is "
     "present (or its last TN line) and replace it with that same text, a blank line, then ⟦n⟧ and the new "
-    "paragraph. A ⟦n⟧ marker may only start such an inserted paragraph.\n"
+    "paragraph. A ⟦n⟧ marker may only start such an inserted source block. If BOOK RULES require additional "
+    "English paragraphs inside that inserted block, start each of them with ⟦+⟧ after a blank line. "
+    "For edits to existing English, use ordinary Markdown and blank lines, without any markers.\n"
     "Edits that break these rules are rejected automatically, and every rejection is reported.\n\n"
     "RESPONSE FORMAT - respond with ONLY a valid JSON object. No preamble, no explanation, no markdown code fences.\n"
     "{\"phase\": \"REVIEW\", \"summary\": \"One or two sentences on what you found.\", \"edits\": [{\"chapter\": 812, "
     "\"kind\": \"omission\", \"reason\": \"⟦15⟧ was missing\", \"search_replace\": [{\"search\": \"He nodded.\", "
     "\"replace\": \"He nodded.\\n\\n⟦15⟧ She left the hall.\"}]}]}\n"
-    "kind is one of: omission, addition, mistranslation, name, term, voice, grammar."
+    "kind is one of: omission, addition, mistranslation, name, term, voice, grammar, rule."
 )
 
 REVIEW_TURN = (
@@ -234,7 +240,7 @@ def build_messages(book_dir: str, group: list) -> list[dict]:
     body = "\n\n".join(render_target(t) for t in group)
     chinese = "\n".join("\n".join(t.source.zh) for t in group)
     messages = [{"role": "system", "content": REVIEW_SYSTEM}]
-    context = prompts.book_context(book_dir, chinese)
+    context = prompts.book_context(book_dir, chinese, chapter_numbers=[target.source.chapter for target in group])
     if context:
         messages.append({"role": "system", "content": context})
     messages.append({"role": "user", "content": f"{REVIEW_TURN}\n\n{body}"})

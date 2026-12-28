@@ -41,7 +41,8 @@ class BookCase(unittest.TestCase):
     def _chapter(self, number: int, md: str, raw: str = RAW) -> str:
         path = os.path.join(self.book, f"Chapter {number}.md")
         _write(path, md)
-        storage.save_scraped_page(self.book, number, raw.replace("第1章", f"第{number}章"))
+        if raw is not None:
+            storage.save_scraped_page(self.book, number, raw.replace("第1章", f"第{number}章"))
         return path
 
     def _audit(self, number: int, path: str):
@@ -179,6 +180,42 @@ class ScriptTests(BookCase):
         text = _read(out)
         self.assertIn("## Chapter 2", text)
         self.assertIn("Missing translator's notes", text)
+
+    def test_mixed_review_attaches_raw_only_where_available(self):
+        self._chapter(1, SHORT_MD)
+        self._chapter(2, FULL_MD.replace("Chapter 1", "Chapter 2"), raw=None)
+        out = os.path.join(self.library, "findings.md")
+        with self._which(), mock.patch("booktl.combine.run_combine", return_value=0) as run:
+            code = audit.main(self._base("--range", "1-2", "-y", "--findings-out", out))
+        self.assertEqual(code, audit.EXIT_OK)
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        self.assertEqual([os.path.basename(arg) for arg in argv if arg.endswith((".md", ".txt"))],
+                         ["Chapter 1.md", "ch_000001.txt", "Chapter 2.md"])
+        prompt = _read(out)
+        self.assertIn("[omission]", prompt.split("## Chapter 2", 1)[0])
+        translation_only = prompt.split("## Chapter 2", 1)[1]
+        self.assertIn("Translation only", translation_only)
+        self.assertNotIn("[omission]", translation_only)
+
+    def test_review_all_sends_clean_chapters_without_tn_pass(self):
+        self._chapter(1, FULL_MD)
+        out = os.path.join(self.library, "findings.md")
+        with self._which():
+            code = audit.main(self._base("--range", "1", "--review-all", "--no-tns",
+                                         "--dry-run", "--findings-out", out))
+        self.assertEqual(code, audit.EXIT_OK)
+        self.assertIn("No automatic problems flagged", _read(out))
+        self.assertNotIn("Missing translator's notes", _read(out))
+
+    def test_alignment_skips_model_setup_without_raws(self):
+        self._chapter(1, FULL_MD, raw=None)
+        out = os.path.join(self.library, "findings.md")
+        with self._which(), mock.patch("audit._align_config") as configure:
+            code = audit.main(self._base("--range", "1", "--align", "--dry-run", "--findings-out", out))
+        self.assertEqual(code, audit.EXIT_OK)
+        configure.assert_not_called()
+        self.assertIn("Translation only", _read(out))
 
     def test_no_problems_sends_nothing(self):
         self._chapter(1, FULL_MD)
