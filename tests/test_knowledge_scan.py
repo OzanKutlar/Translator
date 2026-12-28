@@ -80,7 +80,13 @@ class PackingTests(unittest.TestCase):
 class ReplyTests(unittest.TestCase):
     def test_empty_chapter_result_is_valid(self):
         raw = '{"chapters": [{"chapter": 1, "characterKnowledge": []}]}'
-        self.assertEqual(knowledge_scan.parse_reply(raw, [1]), {1: []})
+        self.assertEqual(knowledge_scan.parse_reply(raw, [1]), {1: knowledge_scan.ScanChapter([], [])})
+
+    def test_name_candidates_are_retained(self):
+        candidate = {"Chinese": "林枫", "English": "Lin Feng", "SourceId": 1}
+        raw = json.dumps({"chapters": [{"chapter": 1, "characterKnowledge": [], "nameCandidates": [candidate]}]})
+        reply = knowledge_scan.parse_reply(raw, [1])
+        self.assertEqual(reply[1].name_candidates, [candidate])
 
     def test_missing_chapter_rejected(self):
         with self.assertRaises(knowledge_scan.InvalidScanReply):
@@ -102,6 +108,14 @@ class ReplyTests(unittest.TestCase):
         self.assertIn("=== CHAPTER 1 ===", messages[-1]["content"])
         self.assertIn("=== CHAPTER 2 ===", messages[-1]["content"])
         self.assertIn("=== END CHAPTER 2 ===", messages[-1]["content"])
+        self.assertIn("⟦1⟧ 林枫", messages[-1]["content"])
+
+    def test_existing_english_reference_is_included(self):
+        context = {1: {1: "Lin Feng entered the hall."}}
+        batches, _ = knowledge_scan.pack_batches({1: raw_page(1)}, 10, context)
+        messages = knowledge_scan.build_messages(batches[0], context)
+        self.assertIn("EXISTING ENGLISH NAME REFERENCES", messages[-1]["content"])
+        self.assertIn("⟦1⟧ EN: Lin Feng entered the hall.", messages[-1]["content"])
 
 
 class ExecutionTests(unittest.TestCase):

@@ -203,7 +203,8 @@ Everything typed into the console is a command, so no `/` prefix is needed (a le
 - `character <name> [--at chapter]` — Display source-supported character observations, optionally restricted to a historical chapter.
 - `character history <name>` — Display the character's chronological knowledge history.
 - `character relationships <name>` — Display relationship observations and their evidence.
-- `character scan <chapters>` — Extract character knowledge from historical Chinese source chapters without modifying their translations.
+- `character scan <chapters>` — Extract historical character knowledge and recover English names from existing aligned translations.
+- `character register <chinese> = <english>` — Confirm a proposed character name without replacing an existing name lock.
 - `rules` / `book rules` — Open the selected book's [Book Rules](#book-rules) menu to add, edit, enable, disable or delete custom translation instructions.
 - `goal <n|+n|none>` — Set the stop chapter (e.g. `goal 3000`, or `goal +50` for the next 50 chapters).
 - `progress` — Render current scraping and translation progress bars plus the queue line.
@@ -308,6 +309,7 @@ Only problems get a ⚠, and they are grouped: one Term drift line per batch (up
 - `_qa/review.jsonl` — Every reviewer edit: applied, rejected (with the reason) or undone.
 - `Style.md` — The book's own style choices and phrase caps (optional).
 - `Characters/CharacterKnowledge.sqlite3` — Persistent, chapter-indexed, evidence-supported character observations. Existing character Markdown files and `Characters.json` remain intact.
+- `Characters/NameCandidates.json` — Recovered and proposed English character names with chapter and source-paragraph references.
 - `BookRules.json` — Persistent, user-defined translation and formatting instructions, with individual enable/disable states (optional).
 - `_qa/audit/audit_<time>.md` — Findings saved by `audit.py`, exactly as they were piped to combineCopy.
 
@@ -360,7 +362,9 @@ Translator maintains a persistent character knowledge database in addition to it
 
 Observations can describe identity, appearance, gender, pronouns, personality, speech, forms of address, aliases, titles, relationships, affiliations, ranks, abilities, equipment, status and significant events.
 
-Each observation contains a Chinese name, category, optional subject, English description, exact Chinese evidence and the chapter where the evidence appears. Before saving it, Translator verifies that the evidence is an exact substring of a source paragraph in the specified chapter and contains the character's name. This verifies the quotation, rather than independently proving the model's interpretation. Ambiguous interpretations and contradictory historical observations require care.
+Each observation contains a Chinese name, category, optional subject, English description, source paragraph reference and the chapter where the evidence appears. Translator retrieves the original Chinese evidence directly from the referenced source paragraph and verifies that the character's name occurs there. A short exact quotation may also be supplied to identify a specific detail. Older quotation-only responses remain supported. This establishes the provenance of the evidence rather than independently proving the model's interpretation.
+
+Character scans also recover English name renderings from selected existing aligned translations. A name is eligible for automatic registration if it appears in the matching saved English paragraph and does not conflict with another recovered rendering or an existing character profile. Missing or conflicting name mappings are shown as proposals in `characters` and can be confirmed with `character register <chinese> = <english>`. Existing locked names are never replaced automatically.
 
 The historical knowledge database is transactional and persists across restarts. Repeated identical observations within a chapter are deduplicated. Repeated facts across different chapters remain as separate historical records but are deduplicated when constructing translation context.
 

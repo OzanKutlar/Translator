@@ -18,6 +18,7 @@ MAX_NAME = 60
 MAX_SUBJECT = 100
 MAX_VALUE = 240
 MAX_EVIDENCE = 300
+MAX_SOURCE_EVIDENCE = 8000
 MAX_PROMPT_OBSERVATIONS = 35
 MAX_PROMPT_CANDIDATES = 300
 MAX_CONTEXT_CHARS = 9000
@@ -102,10 +103,6 @@ def _observation(item, sources: dict) -> tuple[Observation | None, str]:
         return None, "Unsupported observation category"
     if not value:
         return None, "Missing or overlong observation value"
-    if len(evidence) < 4:
-        return None, "Missing, invalid or overlong evidence"
-    if chinese not in evidence:
-        return None, "Evidence does not contain the character name"
     if item.get("Subject") and not subject:
         return None, "Invalid or overlong subject"
     if kind == "relationship" and not subject:
@@ -113,6 +110,27 @@ def _observation(item, sources: dict) -> tuple[Observation | None, str]:
     paragraphs = sources[chapter]
     if not isinstance(paragraphs, (list, tuple)):
         return None, "Original source paragraphs unavailable"
+    source_id = item.get("SourceId")
+    if source_id is not None:
+        if type(source_id) is not int or not 1 <= source_id <= len(paragraphs):
+            return None, "Invalid source paragraph reference"
+        paragraph = paragraphs[source_id - 1]
+        if not isinstance(paragraph, str) or not paragraph.strip():
+            return None, "Referenced source paragraph is unavailable"
+        if chinese not in paragraph:
+            return None, "Referenced paragraph does not contain the character name"
+        # Prefer a valid precise quotation when supplied, but do not require the model
+        # to reproduce it exactly. Otherwise the original paragraph is the evidence.
+        if len(evidence) >= 4 and chinese in evidence and evidence in paragraph:
+            return Observation(chinese, kind, subject, value, evidence, chapter), ""
+        if len(paragraph) > MAX_SOURCE_EVIDENCE:
+            return None, "Referenced paragraph exceeds evidence limit; a shorter exact quotation is required"
+        return Observation(chinese, kind, subject, value, paragraph, chapter), ""
+    # Compatibility with existing models and older manually pasted replies.
+    if len(evidence) < 4:
+        return None, "Missing, invalid or overlong evidence"
+    if chinese not in evidence:
+        return None, "Evidence does not contain the character name"
     if not any(isinstance(paragraph, str) and evidence in paragraph for paragraph in paragraphs):
         return None, "Evidence is not an exact quotation from the source chapter"
     return Observation(chinese, kind, subject, value, evidence, chapter), ""
@@ -256,7 +274,12 @@ def prompt_block(book_dir: str, chinese_text: str, before: int | None) -> str:
     size = sum(len(line) + 1 for line in lines)
     for observation in observations:
         subject = f" ({observation.subject})" if observation.subject else ""
-        line = f"- Ch {observation.chapter} · {observation.chinese} · {observation.kind}{subject}: {observation.value} · Evidence: {observation.evidence}"
+        evidence = observation.evidence
+        if len(evidence) > MAX_EVIDENCE:
+            position = evidence.find(observation.chinese)
+            start = max(0, position - MAX_EVIDENCE // 3)
+            evidence = ("…" if start else "") + evidence[start:start + MAX_EVIDENCE] + "…"
+        line = f"- Ch {observation.chapter} · {observation.chinese} · {observation.kind}{subject}: {observation.value} · Evidence: {evidence}"
         if size + len(line) + 50 > MAX_CONTEXT_CHARS:
             break
         lines.append(line)
@@ -269,14 +292,17 @@ EXTRACTION_INSTRUCTIONS = (
     "Maintain chapter-aware character knowledge in the characterKnowledge array. "
     "Record only significant observations explicitly supported by the current original Chinese chapter, "
     "including newly introduced characters and genuine changes to existing characters. "
-    "Each observation must have Chinese, Kind, Subject, Value, Evidence and Chapter fields. "
+    "Each observation must have Chinese, Kind, Subject, Value, SourceId and Chapter fields. Evidence is optional. "
     "Chinese is the exact name as written in that chapter. Kind is one of: identity, appearance, gender, "
     "pronoun, personality, voice, address, alias, title, relationship, affiliation, rank, ability, equipment, status, event. "
     "Subject identifies the specific relationship target, ability, faction, rank system or other relevant subject. "
     "For relationships, name the other character as Subject. Use an empty Subject when none is needed. "
     "Value is a concise English statement of what the source actually establishes; maximum 240 characters. "
-    "Evidence is an exact continuous Chinese quotation of at most 300 characters containing the exact character name. "
-    "The evidence must come from the specified numeric Chapter, using authoritative chapter numbers supplied by the application. "
+    "SourceId is the positive integer source paragraph marker shown in the Chinese text: for example, use 12 for ⟦12⟧. "
+    "Never invent a paragraph number or use another chapter's paragraph. Select the paragraph that directly supports the observation "
+    "and contains the exact Chinese character name. The software retrieves the original paragraph automatically. "
+    "Optionally include a short exact Chinese Evidence quotation containing the name when it helps identify a specific detail. "
+    "Do not paraphrase the evidence. Use the authoritative numeric Chapter supplied by the application. "
     "Do not claim gender, identity, relationships, abilities or personality on the basis of speculation. "
     "Report a character's own statement as a statement, not an independently established fact. "
     "Do not interpret a rumour, prediction, disguise or mistaken belief as a confirmed fact. "
@@ -292,7 +318,7 @@ def scan_messages(chapter: int, paragraphs: list[str]) -> list[dict]:
         raise ValueError("Invalid chapter for character scanning.")
     if not paragraphs or any(not isinstance(part, str) for part in paragraphs):
         raise ValueError("No usable source paragraphs.")
-    source = "\n\n".join(part for part in paragraphs if part.strip())
+    source = "\n\n".join(f"⟦{index}⟧ {part}" for index, part in enumerate(paragraphs, start=1) if part.strip())
     if not source or len(source) > MAX_SCAN_CHARS:
         raise ValueError(f"Source must contain between 1 and {MAX_SCAN_CHARS:,} characters for one scan.")
     system = (

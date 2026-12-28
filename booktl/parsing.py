@@ -125,7 +125,7 @@ _VALID_JSON_KEYS = [
     "candidateTerms", "ProposedEnglish",
     "notes", "afterId", "kind", "zh", "correction", "text", "paragraphs", "id",
     "sourceFixes", "continuity", "issue", "SameAs",
-    "characterKnowledge", "Kind", "Subject", "Value", "Evidence", "Chapter",
+    "characterKnowledge", "Kind", "Subject", "Value", "Evidence", "Chapter", "SourceId", "nameCandidates",
     "phase", "summary", "edits", "chapter", "search_replace", "search", "replace", "reason",
     "map", "en",
 ]

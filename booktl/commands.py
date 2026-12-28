@@ -10,7 +10,7 @@ from . import console as con
 from . import glossary
 from . import storage
 from . import termlookup
-from . import characters, knowledge, knowledge_scan, menu, qalog, rules, style, termlint, termrename
+from . import character_names, characters, knowledge, knowledge_scan, menu, qalog, rules, style, termlint, termrename
 from .client import ApiClient
 from .config import Config, ConfigError
 from .library import ask_reopen, create_book, open_url, select_book
@@ -71,7 +71,8 @@ HELP_ROWS = (
     ("character <name> [--at chapter]", "Inspect character knowledge, optionally restricted to a historical chapter."),
     ("character history <name>", "Show chronological source-supported observations for a character."),
     ("character relationships <name>", "Show recorded relationships and supporting evidence."),
-    ("character scan <chapters>", "Extract knowledge from historical Chinese chapters using the selected model."),
+    ("character scan <chapters>", "Extract historical knowledge and recover character names from saved translations."),
+    ("character register <chinese> = <english>", "Confirm a proposed English character name without replacing existing name locks."),
     ("goal <n|+n|none>", "Set or clear the stop chapter. With a goal the scraper runs until the goal; without one it waits at 4 x batch size pending pages."),
     ("progress", "Display current scraping and translation progress bars."),
     ("pending [all]", "List pending chapters and in-flight batches; 'all' lists every page (aliases: buffer, queue)."),
@@ -687,7 +688,8 @@ def cmd_terms(ctx: ReplContext, args: list[str]) -> None:
 
 CHARACTER_USAGE = (
     "Usage: character <name> [--at chapter] · character history <name> · "
-    "character relationships <name> · character scan <chapters>"
+    "character relationships <name> · character scan <chapters> · "
+    "character register <chinese> = <english>"
 )
 
 
@@ -696,6 +698,8 @@ def _character_index(book_dir: str) -> dict:
     index = {chinese: [english, None, None, 0] for chinese, english in mapping.items()}
     for chinese, first, latest, count in knowledge.summaries(book_dir):
         index[chinese] = [mapping.get(chinese, ""), first, latest, count]
+    for chinese in character_names.labels(book_dir):
+        index.setdefault(chinese, [mapping.get(chinese, ""), None, None, 0])
     return index
 
 
@@ -707,10 +711,12 @@ def cmd_characters(ctx: ReplContext, args: list[str]) -> None:
     query = " ".join(args).casefold().strip()
     index = _character_index(ctx.cfg.book_dir)
     rows = []
+    suggestions = character_names.labels(ctx.cfg.book_dir)
     for chinese, (english, first, latest, count) in sorted(index.items()):
-        if query and query not in chinese.casefold() and query not in english.casefold():
+        display_name = english or suggestions.get(chinese, "Not registered")
+        if query and query not in chinese.casefold() and query not in display_name.casefold():
             continue
-        rows.append((chinese, english or "Not registered", first or "—", latest or "—", count))
+        rows.append((chinese, display_name, first or "—", latest or "—", count))
     if not rows:
         con.info("No matching characters. Translate more chapters or use 'character scan <chapters>'.")
         return
@@ -781,7 +787,7 @@ def _character_profile(book_dir: str, args: list[str], mode: str) -> None:
             key = (observation.chinese, observation.kind, observation.subject, observation.value.casefold())
             unique.setdefault(key, observation)
         observations = sorted(unique.values(), key=lambda observation: (-observation.chapter, observation.kind))[:25]
-    rows = [(o.chapter, o.chinese, o.kind, o.subject or "—", o.value, o.evidence) for o in observations]
+    rows = [(o.chapter, o.chinese, o.kind, o.subject or "—", o.value, _short(o.evidence, 300)) for o in observations]
     _print_table("Character evidence", ("Chapter", "Name", "Kind", "Subject", "Observation", "Chinese evidence"), rows)
     con.dim("Observations are model interpretations backed by matching source quotations, not independently verified facts.")
 
@@ -795,6 +801,10 @@ def _print_character_scan_result(item: knowledge_scan.ChapterResult) -> None:
         con.warn(f"Chapter {item.chapter}: no scan result received.")
         return
     con.info(f"Chapter {item.chapter}: {result.added} added, {result.rejected} rejected, {result.duplicates} duplicate(s).")
+    if item.names_added:
+        con.dim(f"  Recorded {item.names_added} English name candidate(s).")
+    if item.name_warning:
+        con.warn(f"  Name recovery: {escape(item.name_warning)}")
     for reason, count in result.reasons:
         con.dim(f"  Rejected {count}: {escape(reason)}")
 
@@ -824,7 +834,9 @@ def _character_scan(ctx: ReplContext, args: list[str]) -> None:
     if not pages:
         return
     raw_pages = {chapter: raw for chapter, (raw, _source) in pages.items()}
-    batches, skipped = knowledge_scan.pack_batches(raw_pages, ctx.cfg.batch_size)
+    english_context = character_names.prepare_context(ctx.cfg.book_dir, raw_pages)
+    con.dim(f"Found existing aligned English references for {len(english_context)} chapter(s).")
+    batches, skipped = knowledge_scan.pack_batches(raw_pages, ctx.cfg.batch_size, english_context)
     for item in skipped:
         _print_character_scan_result(item)
     if not batches:
@@ -840,6 +852,7 @@ def _character_scan(ctx: ReplContext, args: list[str]) -> None:
             on_event=lambda message: con.info(escape(message)),
             on_result=_print_character_scan_result,
             on_usage=ctx.pipeline._record_usage,
+            english_context=english_context,
         )
     except KeyboardInterrupt:
         con.warn("Character scan interrupted. Outstanding requests were cancelled; previously committed observations have been retained.")
@@ -858,6 +871,18 @@ def _character_scan(ctx: ReplContext, args: list[str]) -> None:
     if reason_counts:
         rows = sorted(reason_counts.items(), key=lambda item: (-item[1], item[0]))
         _print_table("Character observation rejection summary", ("Reason", "Count"), rows)
+    try:
+        registered, warnings = character_names.register_recovered(ctx.cfg.book_dir)
+        if registered:
+            con.ok(f"Registered {registered} English character name(s) recovered from existing translations.")
+        for warning in warnings:
+            con.warn(f"Character name recovery: {escape(warning)}")
+        mapping = characters.name_map(ctx.cfg.book_dir)
+        unresolved = {chinese: label for chinese, label in character_names.labels(ctx.cfg.book_dir).items() if chinese not in mapping}
+        if unresolved:
+            con.info(f"{len(unresolved)} character name(s) still require confirmation. Use 'characters' to view proposals and 'character register <chinese> = <english>' to approve a name.")
+    except (OSError, ValueError) as error:
+        con.warn(f"Character name registration failed: {escape(str(error))}")
     if failed:
         con.warn(f"Unsuccessful chapters: {escape(format_chapter_ranges(sorted(set(failed))))}. Run character scan again for these chapters to retry them.")
 
@@ -872,6 +897,18 @@ def cmd_character(ctx: ReplContext, args: list[str]) -> None:
     sub = args[0].lower()
     if sub == "scan":
         _character_scan(ctx, args[1:])
+    elif sub == "register":
+        assignment = " ".join(args[1:])
+        chinese, separator, english = assignment.partition("=")
+        if not separator or not chinese.strip() or not english.strip():
+            con.warn("Usage: character register <chinese> = <english>")
+            return
+        with ctx.pipeline.lock:
+            if not ctx.pipeline.can_switch_book():
+                con.warn("Finish pending translations and reviews before confirming a character name.")
+                return
+            ok, message = character_names.register_confirmed(ctx.cfg.book_dir, chinese, english)
+        (con.ok if ok else con.warn)(escape(message))
     elif sub in ("history", "relationships"):
         _character_profile(ctx.cfg.book_dir, args[1:], sub)
     else:
