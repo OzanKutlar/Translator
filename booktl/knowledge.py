@@ -3,6 +3,7 @@
 import os
 import sqlite3
 import threading
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 
@@ -57,6 +58,7 @@ class RecordResult:
     added: int = 0
     rejected: int = 0
     duplicates: int = 0
+    reasons: tuple[tuple[str, int], ...] = ()
 
 
 def knowledge_path(book_dir: str) -> str:
@@ -83,9 +85,9 @@ def earliest_chapter(chapters) -> int | None:
     return min(chapters)
 
 
-def _observation(item, sources: dict) -> Observation | None:
+def _observation(item, sources: dict) -> tuple[Observation | None, str]:
     if not isinstance(item, dict):
-        return None
+        return None, "Observation is not an object"
     chinese = _text(item.get("Chinese"), MAX_NAME)
     kind = _text(item.get("Kind"), 32).lower()
     subject = _text(item.get("Subject", ""), MAX_SUBJECT)
@@ -93,40 +95,54 @@ def _observation(item, sources: dict) -> Observation | None:
     evidence = _text(item.get("Evidence"), MAX_EVIDENCE)
     chapter = item.get("Chapter")
     if type(chapter) is not int or chapter <= 0 or chapter not in sources:
-        return None
+        return None, "Incorrect or missing chapter number"
     if len(chinese) < 2 or not any("\u3400" <= char <= "\u9fff" for char in chinese):
-        return None
-    if kind not in ALLOWED_KINDS or not value or len(evidence) < 4:
-        return None
+        return None, "Invalid Chinese character name"
+    if kind not in ALLOWED_KINDS:
+        return None, "Unsupported observation category"
+    if not value:
+        return None, "Missing or overlong observation value"
+    if len(evidence) < 4:
+        return None, "Missing, invalid or overlong evidence"
     if chinese not in evidence:
-        return None
+        return None, "Evidence does not contain the character name"
     if item.get("Subject") and not subject:
-        return None
+        return None, "Invalid or overlong subject"
     if kind == "relationship" and not subject:
-        return None
+        return None, "Relationship is missing its target character"
     paragraphs = sources[chapter]
     if not isinstance(paragraphs, (list, tuple)):
-        return None
+        return None, "Original source paragraphs unavailable"
     if not any(isinstance(paragraph, str) and evidence in paragraph for paragraph in paragraphs):
-        return None
-    return Observation(chinese, kind, subject, value, evidence, chapter)
+        return None, "Evidence is not an exact quotation from the source chapter"
+    return Observation(chinese, kind, subject, value, evidence, chapter), ""
+
+
+def validate_detailed(items, sources: dict) -> tuple[list[Observation], Counter]:
+    """Validate observations and count each specific rejection reason."""
+    if not isinstance(sources, dict):
+        raise ValueError("Character observation sources must be a chapter mapping.")
+    reasons = Counter()
+    if not isinstance(items, list):
+        reasons["Character knowledge is not an array"] += 1
+        return [], reasons
+    observations = []
+    overflow = max(0, len(items) - MAX_OBSERVATIONS)
+    if overflow:
+        reasons["Observation limit exceeded"] += overflow
+    for item in items[:MAX_OBSERVATIONS]:
+        observation, reason = _observation(item, sources)
+        if observation is None:
+            reasons[reason] += 1
+        else:
+            observations.append(observation)
+    return observations, reasons
 
 
 def validate(items, sources: dict) -> tuple[list[Observation], int]:
-    """Accept only bounded observations with exact evidence in the specified source chapter."""
-    if not isinstance(sources, dict):
-        raise ValueError("Character observation sources must be a chapter mapping.")
-    if not isinstance(items, list):
-        return [], 1
-    observations = []
-    rejected = max(0, len(items) - MAX_OBSERVATIONS)
-    for item in items[:MAX_OBSERVATIONS]:
-        observation = _observation(item, sources)
-        if observation is None:
-            rejected += 1
-        else:
-            observations.append(observation)
-    return observations, rejected
+    """Compatibility wrapper returning the original observation list and rejection count."""
+    observations, reasons = validate_detailed(items, sources)
+    return observations, sum(reasons.values())
 
 
 def _connect(path: str):
@@ -135,9 +151,11 @@ def _connect(path: str):
 
 def record(book_dir: str, items, sources: dict) -> RecordResult:
     """Validate and transactionally persist observations without changing legacy profiles."""
-    observations, rejected = validate(items, sources)
+    observations, reason_counts = validate_detailed(items, sources)
+    rejected = sum(reason_counts.values())
+    reasons = tuple(reason_counts.most_common())
     if not observations:
-        return RecordResult(rejected=rejected)
+        return RecordResult(rejected=rejected, reasons=reasons)
     path = knowledge_path(book_dir)
     with _file_lock:
         try:
@@ -154,7 +172,7 @@ def record(book_dir: str, items, sources: dict) -> RecordResult:
                     added = connection.total_changes - before
         except (OSError, sqlite3.Error) as error:
             raise ValueError(f"Could not save character knowledge: {error}") from error
-    return RecordResult(added, rejected, len(observations) - added)
+    return RecordResult(added, rejected, len(observations) - added, reasons)
 
 
 def _query(book_dir: str, sql: str, params: tuple = ()) -> list:

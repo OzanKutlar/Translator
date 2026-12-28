@@ -10,8 +10,8 @@ from . import console as con
 from . import glossary
 from . import storage
 from . import termlookup
-from . import characters, knowledge, menu, parsing, qalog, rules, segments, style, termlint, termrename
-from .client import ApiClient, ApiError
+from . import characters, knowledge, knowledge_scan, menu, qalog, rules, style, termlint, termrename
+from .client import ApiClient
 from .config import Config, ConfigError
 from .library import ask_reopen, create_book, open_url, select_book
 from .parsing import format_chapter_ranges
@@ -786,19 +786,17 @@ def _character_profile(book_dir: str, args: list[str], mode: str) -> None:
     con.dim("Observations are model interpretations backed by matching source quotations, not independently verified facts.")
 
 
-def _scan_character_chapter(ctx: ReplContext, chapter: int, raw: str) -> knowledge.RecordResult:
-    paragraphs = list(segments.split_page(raw).body)
-    messages = knowledge.scan_messages(chapter, paragraphs)
-    label = f"Character scan: Chapter {chapter}"
-    con.sent(f"{label} sent to the selected model")
-    response, _usage = ctx.client.chat(ctx.cfg, messages, label=label)
-    payload, error = parsing.load_json_reply(response)
-    if error or not isinstance(payload, dict):
-        raise ValueError(error or "Expected a JSON object from character scan.")
-    items = payload.get("characterKnowledge")
-    if not isinstance(items, list):
-        raise ValueError("Character scan reply is missing the characterKnowledge array.")
-    return knowledge.record(ctx.cfg.book_dir, items, {chapter: paragraphs})
+def _print_character_scan_result(item: knowledge_scan.ChapterResult) -> None:
+    if item.error:
+        con.warn(f"Chapter {item.chapter}: scan failed ({escape(item.error)})")
+        return
+    result = item.result
+    if result is None:
+        con.warn(f"Chapter {item.chapter}: no scan result received.")
+        return
+    con.info(f"Chapter {item.chapter}: {result.added} added, {result.rejected} rejected, {result.duplicates} duplicate(s).")
+    for reason, count in result.reasons:
+        con.dim(f"  Rejected {count}: {escape(reason)}")
 
 
 def _character_scan(ctx: ReplContext, args: list[str]) -> None:
@@ -825,26 +823,43 @@ def _character_scan(ctx: ReplContext, args: list[str]) -> None:
         con.warn(f"No saved Chinese source: {escape(format_chapter_ranges(missing))}")
     if not pages:
         return
-    con.info(f"Scanning {len(pages)} chapter(s); up to one additional API call per chapter. Existing translations will not be modified.")
-    added = rejected = duplicates = completed = 0
-    for chapter in chapters:
-        if chapter not in pages:
-            continue
-        raw, _source = pages[chapter]
-        try:
-            result = _scan_character_chapter(ctx, chapter, raw)
-        except (ApiError, OSError, ValueError) as error:
-            con.warn(f"Chapter {chapter}: scan failed ({escape(str(error))})")
-            continue
-        except KeyboardInterrupt:
-            con.warn("Character scan interrupted. Previously saved observations have been retained.")
-            break
-        completed += 1
-        added += result.added
-        rejected += result.rejected
-        duplicates += result.duplicates
-        con.info(f"Chapter {chapter}: {result.added} added, {result.rejected} rejected, {result.duplicates} duplicate(s).")
-    con.ok(f"Character scan finished: {completed} chapter(s), {added} new observations, {duplicates} duplicate(s), {rejected} rejected.")
+    raw_pages = {chapter: raw for chapter, (raw, _source) in pages.items()}
+    batches, skipped = knowledge_scan.pack_batches(raw_pages, ctx.cfg.batch_size)
+    for item in skipped:
+        _print_character_scan_result(item)
+    if not batches:
+        con.warn("No usable chapters to scan.")
+        return
+    workers = knowledge_scan.worker_count(ctx.cfg.concurrency, len(batches))
+    total = sum(len(batch) for batch in batches)
+    con.info(f"Scanning {total} chapter(s) in {len(batches)} batch(es) · {workers} parallel worker(s) · batch limit {min(ctx.cfg.batch_size, knowledge_scan.MAX_BATCH_CHAPTERS)}.")
+    con.dim(f"Initial API calls: {len(batches)}. Only unsuccessful responses may require additional calls. Existing translations will not be modified.")
+    try:
+        results = knowledge_scan.run(
+            ctx.client, ctx.cfg, ctx.cfg.book_dir, batches,
+            on_event=lambda message: con.info(escape(message)),
+            on_result=_print_character_scan_result,
+            on_usage=ctx.pipeline._record_usage,
+        )
+    except KeyboardInterrupt:
+        con.warn("Character scan interrupted. Outstanding requests were cancelled; previously committed observations have been retained.")
+        return
+    completed = [item.result for item in results if item.result is not None and not item.error]
+    failed = [item.chapter for item in results if item.error or item.result is None]
+    failed.extend(item.chapter for item in skipped)
+    added = sum(result.added for result in completed)
+    rejected = sum(result.rejected for result in completed)
+    duplicates = sum(result.duplicates for result in completed)
+    con.ok(f"Character scan finished: {len(completed)} chapter(s), {added} new observations, {duplicates} duplicate(s), {rejected} rejected.")
+    reason_counts = {}
+    for result in completed:
+        for reason, count in result.reasons:
+            reason_counts[reason] = reason_counts.get(reason, 0) + count
+    if reason_counts:
+        rows = sorted(reason_counts.items(), key=lambda item: (-item[1], item[0]))
+        _print_table("Character observation rejection summary", ("Reason", "Count"), rows)
+    if failed:
+        con.warn(f"Unsuccessful chapters: {escape(format_chapter_ranges(sorted(set(failed))))}. Run character scan again for these chapters to retry them.")
 
 
 def cmd_character(ctx: ReplContext, args: list[str]) -> None:

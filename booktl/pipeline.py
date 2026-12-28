@@ -1563,6 +1563,8 @@ class Pipeline:
             log.detail(f"Recorded {result.added} character knowledge observation(s)")
         if result.rejected:
             log.warn(f"Ignored {result.rejected} unsupported character knowledge observation(s)")
+            for reason, count in result.reasons[:5]:
+                log.detail(f"Character knowledge rejected {count}: {escape(reason)}")
 
     def _after_save(self, log: BatchLog, works: list, numbers: list[int]) -> None:
         """Checks that need the saved chapters: alignment files, paragraph lengths and character names."""

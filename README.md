@@ -385,9 +385,13 @@ If you have already translated the first ten chapters of a novel, enter:
 character scan 1-10
 ```
 
-The scanner retrieves existing raw Chinese pages and makes one character extraction API call per available chapter. The scan is bounded to 100 chapters per command and uses the currently selected model. Finish pending translations, manual sessions and reviews before starting a scan.
+The scanner retrieves existing raw Chinese pages and groups them into batches using the configured `batch` setting, up to 20 chapters and 60,000 source characters per request. Different batches run concurrently according to the `concurrency` setting, with a maximum of eight scan workers. The scan is bounded to 100 chapters per command and uses the currently selected model. Finish pending translations, manual sessions and reviews before starting a scan.
 
-No saved English chapter, existing character Markdown file, glossary entry or alignment record is rewritten by character scanning. Duplicate observations are ignored. Missing raw chapters and invalid evidence are reported. A scan can be repeated safely.
+For example, `batch 10` followed by `concurrency 3` and `character scan 1-25` normally schedules three API calls: chapters 1–10, 11–20 and 21–25. Large sources may require more batches. If a response is malformed or has incomplete chapter coverage, only that batch is split and retried. Endpoint errors follow the API client's normal retry policy.
+
+No saved English chapter, existing character Markdown file, glossary entry or alignment record is rewritten by character scanning. Duplicate observations are ignored. Missing raw chapters and invalid observations are reported, with rejection counts grouped by reason, such as incorrect chapter numbers, missing relationship targets or evidence that does not exactly match the source.
+
+Successful chapter results are saved immediately. Ctrl+C cancels outstanding requests and retains already committed observations. A scan can be repeated safely; retry only the unsuccessful chapter ranges reported in the final summary.
 
 #### Historical context and spoiler protection
 
