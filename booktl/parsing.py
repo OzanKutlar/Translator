@@ -125,6 +125,7 @@ _VALID_JSON_KEYS = [
     "candidateTerms", "ProposedEnglish",
     "notes", "afterId", "kind", "zh", "correction", "text", "paragraphs", "id",
     "sourceFixes", "continuity", "issue", "SameAs",
+    "characterKnowledge", "Kind", "Subject", "Value", "Evidence", "Chapter",
     "phase", "summary", "edits", "chapter", "search_replace", "search", "replace", "reason",
     "map", "en",
 ]
@@ -232,6 +233,7 @@ class ParsedReply:
     source_fixes: list = field(default_factory=list)   # typos the model corrected
     continuity: list = field(default_factory=list)     # author mistakes the model kept as written
     error: str | None = None
+    character_knowledge: list = field(default_factory=list)
 
 
 def parse_reply(raw_response: str) -> ParsedReply:
@@ -257,6 +259,7 @@ def parse_reply(raw_response: str) -> ParsedReply:
         term_actions=_list_field(parsed, "termActions"),
         source_fixes=_list_field(parsed, "sourceFixes"),
         continuity=_list_field(parsed, "continuity"),
+        character_knowledge=_list_field(parsed, "characterKnowledge"),
     )
 
 

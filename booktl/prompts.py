@@ -1,6 +1,6 @@
 """System prompt definitions and message building logic."""
 
-from . import arcs, characters, glossary, rules, style
+from . import arcs, characters, glossary, knowledge, rules, style
 from .parsing import format_chapter_ranges
 
 MAX_NOTE_PAGES = 100   # pages listed one by one in the chapter note
@@ -166,6 +166,9 @@ SYSTEM_PROMPT = (
 
     "If no character actions are needed, return an empty list for \"characterActions\".\n\n"
 
+    "=== CHARACTER KNOWLEDGE ===\n"
+    + knowledge.EXTRACTION_INSTRUCTIONS + "\n\n"
+
     "=== ARC / VOLUME ENDINGS ===\n"
     "Some authors explicitly announce that a chapter concludes an arc or a volume, for example "
     "（第一卷完）, 本卷完, 第二卷终, (End of Volume One), a chapter title such as 第一卷 终章, "
@@ -254,13 +257,14 @@ SYSTEM_PROMPT = (
 
     "RESPONSE FORMAT - you must respond with ONLY a valid JSON object. "
     "No preamble, no explanation, no markdown code fences, nothing else.\n"
-    "The object must have exactly six keys:\n"
+    "The object must have exactly seven keys:\n"
     "  \"chapters\"         : an array of chapter objects\n"
     "  \"characterActions\" : an array of action objects (or empty list)\n"
     "  \"arcEnds\"          : an array of arc/volume ending objects (almost always an empty list)\n"
     "  \"termActions\"      : an array of term action objects (or empty list)\n"
     "  \"sourceFixes\"      : typos in the Chinese you corrected (see SOURCE ERRORS; use [] when none)\n"
-    "  \"continuity\"       : author mistakes you kept as written (see SOURCE ERRORS; use [] when none)\n\n"
+    "  \"continuity\"       : author mistakes you kept as written (see SOURCE ERRORS; use [] when none)\n"
+    "  \"characterKnowledge\": source-supported character observations (use [] when none)\n\n"
 
     "Each chapter object must have exactly these three fields:\n"
     "  \"chapterNo\" : the chapter identifier string  (e.g. \"Chapter 1615\")\n"
@@ -313,7 +317,8 @@ SYSTEM_PROMPT = (
     "    }\n"
     "  ],\n"
     "  \"sourceFixes\": [],\n"
-    "  \"continuity\": []\n"
+    "  \"continuity\": [],\n"
+    "  \"characterKnowledge\": []\n"
     "}"
 )
 
@@ -393,22 +398,22 @@ TRANSLATE_NOW = (
     "Put Translator's Notes in each chapter's \"notes\" list, never in the text. "
     "Add a \"culture\" or \"pun\" note for every idiom, proverb, allusion, quoted line or joke whose meaning or "
     "image the English alone would lose, with a * in the text right after what each note explains. "
-    'Respond with ONLY the JSON object with the six keys "chapters", "characterActions", '
-    '"arcEnds", "termActions", "sourceFixes" and "continuity".'
+    'Respond with ONLY the JSON object with the seven keys "chapters", "characterActions", '
+    '"arcEnds", "termActions", "sourceFixes", "continuity" and "characterKnowledge".'
 )
 
 
-def _context_blocks(book_dir: str, pages_text: str, prior_usage: str = "") -> list[str]:
-    """Book-specific context for one batch: characters, locked terms, prior usage and arc endings."""
+def _context_blocks(book_dir: str, pages_text: str, prior_usage: str = "", chapter_numbers=None) -> list[str]:
+    """Book context with character observations restricted to earlier source chapters."""
     if not book_dir:
         return []
     blocks = []
-    all_chars = characters.get_all_characters_summary(book_dir)
-    if all_chars:
-        blocks.append(f"=== ALL KNOWN CHARACTERS ===\n{all_chars}\n=== END ALL KNOWN CHARACTERS ===")
-    detected = characters.get_character_context(book_dir, pages_text)
-    if detected:
-        blocks.append(f"=== DETECTED CHARACTER CONTEXT ===\n{detected}\n=== END DETECTED CHARACTER CONTEXT ===")
+    known_names = characters.matched_names_summary(book_dir, pages_text)
+    if known_names:
+        blocks.append(f"=== KNOWN CHARACTER NAMES ===\n{known_names}\n=== END KNOWN CHARACTER NAMES ===")
+    historical = knowledge.prompt_block(book_dir, pages_text, knowledge.earliest_chapter(chapter_numbers))
+    if historical:
+        blocks.append(historical)
     locked = glossary.get_term_context(glossary.match_terms(book_dir, pages_text))
     if locked:
         blocks.append(f"=== LOCKED TERMS ===\n{locked}\n=== END LOCKED TERMS ===")
@@ -429,11 +434,11 @@ def _context_blocks(book_dir: str, pages_text: str, prior_usage: str = "") -> li
     return blocks
 
 
-def book_context(book_dir: str, chinese_text: str) -> str:
-    """The book context blocks (characters, locked terms, arc endings) for some Chinese text, joined."""
+def book_context(book_dir: str, chinese_text: str, chapter_numbers=None) -> str:
+    """Book context for the supplied source and authoritative chapter numbers."""
     if not isinstance(chinese_text, str):
         return ""
-    return "\n\n".join(_context_blocks(book_dir, chinese_text))
+    return "\n\n".join(_context_blocks(book_dir, chinese_text, chapter_numbers=chapter_numbers))
 
 
 def _page_text(number: int, chapter) -> str:
@@ -472,11 +477,11 @@ def _with_note(text: str, note) -> str:
     return f"{text}\n\n{clean}" if clean else text
 
 
-def build_messages(book_dir: str, pages_text: str, prior_usage: str = "", note: str = "") -> list[dict]:
+def build_messages(book_dir: str, pages_text: str, prior_usage: str = "", note: str = "", chapter_numbers=None) -> list[dict]:
     """Construct clean OpenAI-style role messages. prior_usage comes from termlookup."""
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    context_blocks = _context_blocks(book_dir, pages_text, prior_usage)
+    context_blocks = _context_blocks(book_dir, pages_text, prior_usage, chapter_numbers)
 
     if context_blocks:
         messages.append({"role": "system", "content": "\n\n".join(context_blocks)})
@@ -488,9 +493,9 @@ def build_messages(book_dir: str, pages_text: str, prior_usage: str = "", note: 
     return messages
 
 
-def build_manual_prompt(book_dir: str, pages_text: str, note: str = "") -> str:
+def build_manual_prompt(book_dir: str, pages_text: str, note: str = "", chapter_numbers=None) -> str:
     """Construct a single unified text string for manual clipboard export."""
-    parts = [SYSTEM_PROMPT, *_context_blocks(book_dir, pages_text)]
+    parts = [SYSTEM_PROMPT, *_context_blocks(book_dir, pages_text, chapter_numbers=chapter_numbers)]
 
     parts.append(_with_note(f"=== BEGIN PAGES ===\n\n{pages_text}\n\n=== END PAGES ===", note))
     return "\n\n".join(parts)
@@ -498,7 +503,7 @@ def build_manual_prompt(book_dir: str, pages_text: str, note: str = "") -> str:
 
 COORDINATED_SCOUT_TURN = (
     'Prepare shared translation decisions for concurrent batches. For THIS reply only, '
-    'do not translate the chapters and ignore the normal six-key response format.\n'
+    'do not translate the chapters and ignore the normal seven-key response format.\n'
     'Return one JSON object with candidateTerms, candidateCharacters, candidateConventions and continuityHints arrays.\n'
     'candidateTerms covers up to 40 recurring proper nouns, named abilities, titles, items, factions, '
     'places, ranks, effects and other coined terminology. Include Chinese, ProposedEnglish and Type.\n'
@@ -526,7 +531,7 @@ COORDINATED_SCOUT_TURN = (
 )
 
 
-def build_scout_conversation(book_dir: str, pages_text: str, coordinated: bool = False) -> list[dict]:
+def build_scout_conversation(book_dir: str, pages_text: str, coordinated: bool = False, chapter_numbers=None) -> list[dict]:
     """Messages 1-3 of a batch conversation: translation instructions, book context, scout request with the pages.
 
     The translation call continues exactly these messages (see build_translation_followup), so both calls
@@ -535,7 +540,7 @@ def build_scout_conversation(book_dir: str, pages_text: str, coordinated: bool =
     if not isinstance(pages_text, str):
         raise ValueError("pages_text must be a string")
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    context_blocks = _context_blocks(book_dir, pages_text)
+    context_blocks = _context_blocks(book_dir, pages_text, chapter_numbers=chapter_numbers)
     if context_blocks:
         messages.append({"role": "system", "content": "\n\n".join(context_blocks)})
     messages.append({
@@ -613,13 +618,13 @@ REPAIR_TURN = (
 )
 
 
-def build_repair_messages(book_dir: str, request_text: str, chinese_text: str = "") -> list[dict]:
+def build_repair_messages(book_dir: str, request_text: str, chinese_text: str = "", chapter_numbers=None) -> list[dict]:
     """Repair call: the translation instructions, book context for these paragraphs, and the repair request."""
     if not isinstance(request_text, str) or not request_text.strip():
         raise ValueError("request_text must be a non-empty string")
     context = chinese_text if isinstance(chinese_text, str) else ""
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    blocks = _context_blocks(book_dir, context)
+    blocks = _context_blocks(book_dir, context, chapter_numbers=chapter_numbers)
     if blocks:
         messages.append({"role": "system", "content": "\n\n".join(blocks)})
     messages.append({"role": "user", "content": f"{REPAIR_TURN}\n\n{request_text}"})

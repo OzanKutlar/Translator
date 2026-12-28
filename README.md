@@ -199,6 +199,11 @@ Pages with no readable chapter number are keyed as `page:<id>`. They can only be
 Everything typed into the console is a command, so no `/` prefix is needed (a leading `/` is still accepted). Press Tab to complete command names, and type `help` for the full list:
 - `book` — Reopen the book picker (recent books first, **＋ New book…** last).
 - `book new <name>` — Create a new book in the library and switch to it.
+- `characters [search]` — List characters and their recorded knowledge.
+- `character <name> [--at chapter]` — Display source-supported character observations, optionally restricted to a historical chapter.
+- `character history <name>` — Display the character's chronological knowledge history.
+- `character relationships <name>` — Display relationship observations and their evidence.
+- `character scan <chapters>` — Extract character knowledge from historical Chinese source chapters without modifying their translations.
 - `rules` / `book rules` — Open the selected book's [Book Rules](#book-rules) menu to add, edit, enable, disable or delete custom translation instructions.
 - `goal <n|+n|none>` — Set the stop chapter (e.g. `goal 3000`, or `goal +50` for the next 50 chapters).
 - `progress` — Render current scraping and translation progress bars plus the queue line.
@@ -302,6 +307,7 @@ Only problems get a ⚠, and they are grouped: one Term drift line per batch (up
 - `_qa/backups/review/ch_000120/` — The chapter and its alignment file before each round of reviewer edits (used by `review undo`).
 - `_qa/review.jsonl` — Every reviewer edit: applied, rejected (with the reason) or undone.
 - `Style.md` — The book's own style choices and phrase caps (optional).
+- `Characters/CharacterKnowledge.sqlite3` — Persistent, chapter-indexed, evidence-supported character observations. Existing character Markdown files and `Characters.json` remain intact.
 - `BookRules.json` — Persistent, user-defined translation and formatting instructions, with individual enable/disable states (optional).
 - `_qa/audit/audit_<time>.md` — Findings saved by `audit.py`, exactly as they were piped to combineCopy.
 
@@ -347,6 +353,47 @@ Rule-driven paragraph splitting uses a temporary continuation marker (`⟦+⟧`)
     ⟦13⟧ The next source paragraph.
 
 Both markers are removed from the saved Markdown. The two English paragraphs belonging to source paragraph 12 remain together in its alignment record. Markdown tables retain their normal row structure.
+
+### Character Knowledge
+
+Translator maintains a persistent character knowledge database in addition to its established character name mappings and Markdown descriptions. During normal translation, the model returns significant character observations alongside the existing translation response. No additional API call is required for this extraction.
+
+Observations can describe identity, appearance, gender, pronouns, personality, speech, forms of address, aliases, titles, relationships, affiliations, ranks, abilities, equipment, status and significant events.
+
+Each observation contains a Chinese name, category, optional subject, English description, exact Chinese evidence and the chapter where the evidence appears. Before saving it, Translator verifies that the evidence is an exact substring of a source paragraph in the specified chapter and contains the character's name. This verifies the quotation, rather than independently proving the model's interpretation. Ambiguous interpretations and contradictory historical observations require care.
+
+The historical knowledge database is transactional and persists across restarts. Repeated identical observations within a chapter are deduplicated. Repeated facts across different chapters remain as separate historical records but are deduplicated when constructing translation context.
+
+#### Inspecting character knowledge
+
+```text
+characters
+characters Lin
+character Lin Feng
+character history Lin Feng
+character relationships Lin Feng
+character Lin Feng --at 10
+```
+
+The `--at` option restricts observations to the specified chapter and earlier chapters. Character lookup may use an established Chinese or English name. Existing English name mappings and their aliases are not historically versioned, so historical lookups using the exact Chinese spelling avoid automatic alias expansion where possible.
+
+#### Backfilling existing chapters
+
+If you have already translated the first ten chapters of a novel, enter:
+
+```text
+character scan 1-10
+```
+
+The scanner retrieves existing raw Chinese pages and makes one character extraction API call per available chapter. The scan is bounded to 100 chapters per command and uses the currently selected model. Finish pending translations, manual sessions and reviews before starting a scan.
+
+No saved English chapter, existing character Markdown file, glossary entry or alignment record is rewritten by character scanning. Duplicate observations are ignored. Missing raw chapters and invalid evidence are reported. A scan can be repeated safely.
+
+#### Historical context and spoiler protection
+
+Translation, scout, repair and reviewer prompts include only relevant character observations established before the earliest chapter being processed. If a chapter number is unknown, historical observations are omitted rather than guessing the correct timeline.
+
+Undated legacy Markdown character descriptions are preserved on disk but are not included in historical prompts. Established name spellings occurring in the supplied source are still provided to maintain name consistency. Legacy name associations, glossary entries and other pre-existing context are not versioned by this feature, so complete spoiler isolation is not guaranteed for historical books.
 
 ### Paragraph Markers
 

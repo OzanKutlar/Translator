@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from rich.markup import escape
 
 from . import console as con
-from . import activity, arcs, clipaccept, edits, prompts, parsing, qa, qalog, repair, resume, review, segments, storage, style, characters, glossary, termlookup
+from . import activity, arcs, clipaccept, edits, prompts, parsing, qa, qalog, repair, resume, review, segments, storage, style, characters, glossary, knowledge, termlookup
 from .batchlog import BatchLog
 from . import coordination, consistency, continuity
 from .tracker import ChapterTracker
@@ -724,6 +724,7 @@ class Pipeline:
                 prompt = prompts.build_manual_prompt(
                     self.cfg.book_dir, self._mark_entries(entries)[0],
                     prompts.chapter_note([e.chapter for e in entries]),
+                    chapter_numbers=[e.chapter for e in entries],
                 )
             except Exception:
                 self.pool.add(entries, front=True)  # never lose pages if prompt building fails
@@ -761,6 +762,7 @@ class Pipeline:
                 log.detail("Pasted replies are not repaired; chapters with missing paragraphs are listed as Incomplete.")
             chapters = self._finish_chapters(log, works, extras)
             numbers = self._save_results(log, chapters, reply)
+            self._record_character_knowledge(log, works, reply, numbers)
             self._after_save(log, works, numbers)
             self._record_source_reports(log, works, reply, numbers, "manual")
             with self.lock:
@@ -1229,7 +1231,7 @@ class Pipeline:
             if coordinated:
                 self._coordinate_scout(batch_id, entries, scout, token)
             note = prompts.chapter_note([e.chapter for e in entries])
-            messages = self._translation_messages(pages_text, scout, note)
+            messages = self._translation_messages(pages_text, scout, note, [e.chapter for e in entries])
         except ApiCancelled:
             con.dim(cancelled_note)
             return
@@ -1339,6 +1341,7 @@ class Pipeline:
                     self._validate_consistency(log, works, reply, choices, batch_id)
                 chapters = self._finish_chapters(log, works, extras)
                 numbers = self._save_results(log, chapters, reply, first_seen, timing)
+                self._record_character_knowledge(log, works, reply, numbers)
                 self._after_save(log, works, numbers)
                 self._record_source_reports(log, works, reply, numbers, batch_id)
                 self._reconcile(log, batch_id, entries, chapters, numbers)
@@ -1539,6 +1542,28 @@ class Pipeline:
             shown = escape(" · ".join(report.removed[:MAX_LISTED_NAMES]))
             log.warn(f"Removed notes: {shown}{_more_items(len(report.removed), MAX_LISTED_NAMES, 'note', 'notes')}")
 
+    def _record_character_knowledge(self, log: BatchLog, works: list, reply: parsing.ParsedReply,
+                                    numbers: list[int]) -> None:
+        """Persist evidence only for saved chapters with an available original Chinese source."""
+        items = reply.character_knowledge
+        if not items:
+            return
+        saved = set(numbers or [])
+        sources = {
+            work.chapter: work.zh[1:]
+            for work in works
+            if work.chapter in saved and work.parts is not None
+        }
+        try:
+            result = knowledge.record(self.cfg.book_dir, items, sources)
+        except (OSError, ValueError) as error:
+            log.warn(f"Character knowledge could not be saved: {escape(str(error))}")
+            return
+        if result.added:
+            log.detail(f"Recorded {result.added} character knowledge observation(s)")
+        if result.rejected:
+            log.warn(f"Ignored {result.rejected} unsupported character knowledge observation(s)")
+
     def _after_save(self, log: BatchLog, works: list, numbers: list[int]) -> None:
         """Checks that need the saved chapters: alignment files, paragraph lengths and character names."""
         self._record_anchors(log, works, numbers)
@@ -1693,7 +1718,10 @@ class Pipeline:
             return False
         if coordinated_context:
             request = coordinated_context + '\n\n' + request
-        messages = prompts.build_repair_messages(self.cfg.book_dir, request, repair.chinese_text(used))
+        messages = prompts.build_repair_messages(
+            self.cfg.book_dir, request, repair.chinese_text(used),
+            chapter_numbers=[target.work.chapter for target in used],
+        )
         con.sent(f"{label}: Repair round {round_no} sent ({escape(repair.describe_targets(used))})")
         try:
             raw_reply, usage = self.client.chat(self.cfg, messages, cancel=token, label=f"{label}: Repair")
@@ -1811,7 +1839,10 @@ class Pipeline:
     def _scout_once(self, label: str, entries: list[PageEntry], pages_text: str,
                     token: CancelToken | None, coordinated: bool = False) -> ScoutOutcome:
         """One term-query call plus the prior-usage search. Raises ScoutFailed or ApiCancelled."""
-        messages = prompts.build_scout_conversation(self.cfg.book_dir, pages_text, coordinated=True) if coordinated else prompts.build_scout_conversation(self.cfg.book_dir, pages_text)
+        messages = prompts.build_scout_conversation(
+            self.cfg.book_dir, pages_text, coordinated=coordinated,
+            chapter_numbers=[entry.chapter for entry in entries],
+        )
         try:
             raw_reply, usage = self.client.chat(
                 self.cfg, messages, max_tokens=8192 if coordinated else SCOUT_MAX_TOKENS, cancel=token, label=f"{label}: Term query"
@@ -1839,13 +1870,13 @@ class Pipeline:
         batch_chapters = {e.chapter for e in entries if e.chapter is not None}
         return termlookup.build_prior_usage(self.corpus, book_dir, candidates, batch_chapters)
 
-    def _translation_messages(self, pages_text: str, scout: ScoutOutcome, note: str = "") -> list[dict]:
+    def _translation_messages(self, pages_text: str, scout: ScoutOutcome, note: str = "", chapter_numbers=None) -> list[dict]:
         """Continue the term-query conversation, or build one plain call when no term query ran.
 
         Raises ScoutFailed when a term query ran but its conversation cannot be continued.
         """
         if not scout.ran:
-            messages = prompts.build_messages(self.cfg.book_dir, pages_text, note=note)
+            messages = prompts.build_messages(self.cfg.book_dir, pages_text, note=note, chapter_numbers=chapter_numbers)
             if scout.shared_context:
                 messages[-1]['content'] = scout.shared_context + '\n\n' + messages[-1]['content']
             return messages

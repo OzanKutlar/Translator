@@ -190,6 +190,33 @@ def get_all_characters_summary(book_dir: str) -> str:
     )
 
 
+def matched_names_summary(book_dir: str, chinese_text: str) -> str:
+    """Only established name spellings occurring in the supplied source.
+
+    Do not include undated Markdown descriptions or unrelated aliases in historical prompts.
+    """
+    if not isinstance(chinese_text, str) or not chinese_text:
+        return ""
+    mapping = name_map(book_dir)
+    working = chinese_text
+    lines = []
+    for chinese in sorted(mapping, key=lambda name: (-len(name), name)):
+        if chinese not in working:
+            continue
+        lines.append(f"- {chinese} -> {mapping[chinese]}")
+        working = working.replace(chinese, "\x00" * len(chinese))
+        if len(lines) >= 200:
+            break
+    if not lines:
+        return ""
+    return (
+        "These established English name renderings occur in the current source. "
+        "Use their locked spellings. Do not infer historical identities or character facts from this list. "
+        "Use ModChar or AssosiateChar instead of AddChar for established characters where appropriate.\n"
+        + "\n".join(lines)
+    )
+
+
 # ----------------------------------------------------------------------
 # Character actions produced by the LLM
 # ----------------------------------------------------------------------

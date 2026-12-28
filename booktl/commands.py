@@ -10,8 +10,8 @@ from . import console as con
 from . import glossary
 from . import storage
 from . import termlookup
-from . import menu, qalog, rules, style, termlint, termrename
-from .client import ApiClient
+from . import characters, knowledge, menu, parsing, qalog, rules, segments, style, termlint, termrename
+from .client import ApiClient, ApiError
 from .config import Config, ConfigError
 from .library import ask_reopen, create_book, open_url, select_book
 from .parsing import format_chapter_ranges
@@ -67,6 +67,11 @@ HELP_ROWS = (
     ("book new <name>", "Create a new book folder in the library and switch to it."),
     ("rules", "Manage the selected book's translation rules: add, edit, enable, disable and delete."),
     ("book rules", "Open Book Rules for the currently selected book."),
+    ("characters [search]", "List known characters and their recorded knowledge."),
+    ("character <name> [--at chapter]", "Inspect character knowledge, optionally restricted to a historical chapter."),
+    ("character history <name>", "Show chronological source-supported observations for a character."),
+    ("character relationships <name>", "Show recorded relationships and supporting evidence."),
+    ("character scan <chapters>", "Extract knowledge from historical Chinese chapters using the selected model."),
     ("goal <n|+n|none>", "Set or clear the stop chapter. With a goal the scraper runs until the goal; without one it waits at 4 x batch size pending pages."),
     ("progress", "Display current scraping and translation progress bars."),
     ("pending [all]", "List pending chapters and in-flight batches; 'all' lists every page (aliases: buffer, queue)."),
@@ -678,6 +683,184 @@ def cmd_terms(ctx: ReplContext, args: list[str]) -> None:
     con.console.print(_term_table(rows, escape(f"Glossary: {len(rows)} term(s){suffix}")))
     if len(rows) > MAX_TERM_ROWS:
         con.dim(f"Showing {MAX_TERM_ROWS} of {len(rows)} terms. Narrow it down with 'terms <search>'.")
+
+
+CHARACTER_USAGE = (
+    "Usage: character <name> [--at chapter] · character history <name> · "
+    "character relationships <name> · character scan <chapters>"
+)
+
+
+def _character_index(book_dir: str) -> dict:
+    mapping = characters.name_map(book_dir)
+    index = {chinese: [english, None, None, 0] for chinese, english in mapping.items()}
+    for chinese, first, latest, count in knowledge.summaries(book_dir):
+        index[chinese] = [mapping.get(chinese, ""), first, latest, count]
+    return index
+
+
+def cmd_characters(ctx: ReplContext, args: list[str]) -> None:
+    """List established characters and observed named entities."""
+    if not ctx.cfg.book_dir:
+        con.warn("No book directory selected.")
+        return
+    query = " ".join(args).casefold().strip()
+    index = _character_index(ctx.cfg.book_dir)
+    rows = []
+    for chinese, (english, first, latest, count) in sorted(index.items()):
+        if query and query not in chinese.casefold() and query not in english.casefold():
+            continue
+        rows.append((chinese, english or "Not registered", first or "—", latest or "—", count))
+    if not rows:
+        con.info("No matching characters. Translate more chapters or use 'character scan <chapters>'.")
+        return
+    _print_table("Characters", ("Chinese", "English", "First evidence", "Latest evidence", "Observations"), rows)
+
+
+def _character_names(book_dir: str, query: str) -> tuple[list[str], str]:
+    """Resolve Chinese names or established English names without guessing ambiguous matches."""
+    index = _character_index(book_dir)
+    folded = query.casefold()
+    exact = [chinese for chinese, row in index.items()
+             if chinese.casefold() == folded or row[0].casefold() == folded]
+    if not exact:
+        matches = [chinese for chinese, row in index.items()
+                   if folded in chinese.casefold() or folded in row[0].casefold()]
+        if len(matches) != 1:
+            if matches:
+                con.warn("Ambiguous character name. Use 'characters <search>' to choose an exact name.")
+            return [], ""
+        exact = matches
+    english_names = {index[name][0] for name in exact if index[name][0]}
+    if len(english_names) > 1:
+        con.warn("Ambiguous character identity. Enter the exact Chinese name.")
+        return [], ""
+    english = next(iter(english_names), "")
+    if english:
+        exact.extend(name for name, row in index.items() if row[0] == english)
+    return sorted(set(exact)), english or query
+
+
+def _character_query(args: list[str]) -> tuple[str, int | None]:
+    if "--at" not in args:
+        return " ".join(args).strip(), None
+    index = args.index("--at")
+    if index == 0 or index != len(args) - 2:
+        raise ValueError("Use --at followed by one positive chapter number.")
+    value = args[-1]
+    if not value.isascii() or not value.isdecimal() or len(value) > 9 or int(value) <= 0:
+        raise ValueError("Use --at followed by one positive chapter number.")
+    return " ".join(args[:index]).strip(), int(value)
+
+
+def _character_profile(book_dir: str, args: list[str], mode: str) -> None:
+    query, at = _character_query(args)
+    if not query:
+        con.warn(CHARACTER_USAGE)
+        return
+    names, english = _character_names(book_dir, query)
+    if not names:
+        con.info("No matching character knowledge found.")
+        return
+    # A historical view of one named character must not automatically expose later alias links.
+    if at is not None and query in names:
+        names = [query]
+    kind = "relationship" if mode == "relationships" else None
+    observations = knowledge.history(book_dir, names, at=at, kind=kind)
+    con.rule(escape(english))
+    if at is not None:
+        con.dim(f"Observations through Chapter {at}. Existing English name mappings are not historically versioned.")
+    else:
+        con.info(f"Known Chinese spellings: {escape(' / '.join(names))}")
+    if not observations:
+        con.info("No source-supported observations found for this selection.")
+        return
+    if mode == "profile":
+        unique = {}
+        for observation in reversed(observations):
+            key = (observation.chinese, observation.kind, observation.subject, observation.value.casefold())
+            unique.setdefault(key, observation)
+        observations = sorted(unique.values(), key=lambda observation: (-observation.chapter, observation.kind))[:25]
+    rows = [(o.chapter, o.chinese, o.kind, o.subject or "—", o.value, o.evidence) for o in observations]
+    _print_table("Character evidence", ("Chapter", "Name", "Kind", "Subject", "Observation", "Chinese evidence"), rows)
+    con.dim("Observations are model interpretations backed by matching source quotations, not independently verified facts.")
+
+
+def _scan_character_chapter(ctx: ReplContext, chapter: int, raw: str) -> knowledge.RecordResult:
+    paragraphs = list(segments.split_page(raw).body)
+    messages = knowledge.scan_messages(chapter, paragraphs)
+    label = f"Character scan: Chapter {chapter}"
+    con.sent(f"{label} sent to the selected model")
+    response, _usage = ctx.client.chat(ctx.cfg, messages, label=label)
+    payload, error = parsing.load_json_reply(response)
+    if error or not isinstance(payload, dict):
+        raise ValueError(error or "Expected a JSON object from character scan.")
+    items = payload.get("characterKnowledge")
+    if not isinstance(items, list):
+        raise ValueError("Character scan reply is missing the characterKnowledge array.")
+    return knowledge.record(ctx.cfg.book_dir, items, {chapter: paragraphs})
+
+
+def _character_scan(ctx: ReplContext, args: list[str]) -> None:
+    selection = parse_selection(args)
+    if selection.errors or not selection.chapters:
+        for error in selection.errors or ["Usage: character scan <chapters>, e.g. character scan 1-10"]:
+            con.warn(escape(error))
+        return
+    chapters = sorted(set(selection.chapters))
+    if len(chapters) > knowledge.MAX_SCAN_CHAPTERS:
+        con.warn(f"Scan at most {knowledge.MAX_SCAN_CHAPTERS} chapters per command.")
+        return
+    if ctx.cfg.dry_run or not ctx.cfg.model:
+        con.warn("Select a model and disable dry-run mode before scanning character knowledge.")
+        return
+    if not ctx.pipeline.can_switch_book():
+        con.warn("Finish pending translations, manual sessions and reviews before running a historical scan.")
+        return
+    pages, warnings = storage.find_chapter_pages(ctx.cfg.book_dir, chapters)
+    for warning in warnings[:MAX_AUDIT_WARNINGS]:
+        con.warn(escape(warning))
+    missing = [chapter for chapter in chapters if chapter not in pages]
+    if missing:
+        con.warn(f"No saved Chinese source: {escape(format_chapter_ranges(missing))}")
+    if not pages:
+        return
+    con.info(f"Scanning {len(pages)} chapter(s); up to one additional API call per chapter. Existing translations will not be modified.")
+    added = rejected = duplicates = completed = 0
+    for chapter in chapters:
+        if chapter not in pages:
+            continue
+        raw, _source = pages[chapter]
+        try:
+            result = _scan_character_chapter(ctx, chapter, raw)
+        except (ApiError, OSError, ValueError) as error:
+            con.warn(f"Chapter {chapter}: scan failed ({escape(str(error))})")
+            continue
+        except KeyboardInterrupt:
+            con.warn("Character scan interrupted. Previously saved observations have been retained.")
+            break
+        completed += 1
+        added += result.added
+        rejected += result.rejected
+        duplicates += result.duplicates
+        con.info(f"Chapter {chapter}: {result.added} added, {result.rejected} rejected, {result.duplicates} duplicate(s).")
+    con.ok(f"Character scan finished: {completed} chapter(s), {added} new observations, {duplicates} duplicate(s), {rejected} rejected.")
+
+
+def cmd_character(ctx: ReplContext, args: list[str]) -> None:
+    if not ctx.cfg.book_dir:
+        con.warn("No book directory selected.")
+        return
+    if not args:
+        cmd_characters(ctx, [])
+        return
+    sub = args[0].lower()
+    if sub == "scan":
+        _character_scan(ctx, args[1:])
+    elif sub in ("history", "relationships"):
+        _character_profile(ctx.cfg.book_dir, args[1:], sub)
+    else:
+        _character_profile(ctx.cfg.book_dir, args, "profile")
 
 
 def _print_occurrence(occ) -> None:
@@ -1310,6 +1493,8 @@ HANDLERS = {
     "review": cmd_review,
     "style": cmd_style,
     "rules": cmd_rules,
+    "characters": cmd_characters,
+    "character": cmd_character,
 }
 COMMAND_WORDS = tuple(sorted(set(HANDLERS) | {"quit", "retranslate", "buffer", "queue", "glossary", "grab", "clip"}))
 

@@ -240,7 +240,7 @@ def build_messages(book_dir: str, group: list) -> list[dict]:
     body = "\n\n".join(render_target(t) for t in group)
     chinese = "\n".join("\n".join(t.source.zh) for t in group)
     messages = [{"role": "system", "content": REVIEW_SYSTEM}]
-    context = prompts.book_context(book_dir, chinese)
+    context = prompts.book_context(book_dir, chinese, chapter_numbers=[target.source.chapter for target in group])
     if context:
         messages.append({"role": "system", "content": context})
     messages.append({"role": "user", "content": f"{REVIEW_TURN}\n\n{body}"})

@@ -107,9 +107,12 @@ def render(choices):
 
 
 def preceding_context(book, entries):
-    if not entries or entries[0].chapter is None or entries[0].chapter <= 1:
+    if not entries or any(type(entry.chapter) is not int or entry.chapter <= 0 for entry in entries):
         return ''
-    chapter = entries[0].chapter - 1
+    first = min(entry.chapter for entry in entries)
+    if first <= 1:
+        return ''
+    chapter = first - 1
     if any(e.chapter == chapter for e in entries):
         return ''
     try:
