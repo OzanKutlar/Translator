@@ -154,42 +154,81 @@ class Coordinator:
             slot = self._slots.get(batch)
             return bool(slot and self._earlier(batch, slot.book))
 
-    def _earlier(self, batch, book):
-        return [self._slots[k] for k in sorted(self._slots)
+    def _earlier_with_ids(self, batch, book):
+        return [(k, self._slots[k]) for k in sorted(self._slots)
                 if k < batch and self._slots[k].book == book]
+
+    def _earlier(self, batch, book):
+        return [slot for _bid, slot in self._earlier_with_ids(batch, book)]
+
+    def _wait_step(self, batch, token, ready, deadline):
+        if token.is_cancelled or batch not in self._slots:
+            raise ApiCancelled('Coordination cancelled')
+        slot = self._slots[batch]
+        pairs = self._earlier_with_ids(batch, slot.book)
+        earlier = [other for _bid, other in pairs]
+        if ready(earlier):
+            return slot, earlier, pairs, True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f'Coordination timed out for batch {batch}')
+        return slot, earlier, pairs, remaining
+
+    def _wait_locked(self, batch, token, ready, deadline):
+        for _ in range(int(MAX_WAIT_SECONDS / WAIT_INTERVAL) + 2):
+            slot, earlier, _pairs, state = self._wait_step(batch, token, ready, deadline)
+            if state is True:
+                return slot, earlier
+            self._condition.wait(min(state, WAIT_INTERVAL))
+        raise TimeoutError(f'Coordination timed out for batch {batch}')
+
+    def _notify_if_waiting(self, batch, token, ready, describe, on_wait, deadline):
+        if on_wait is None or describe is None:
+            return
+        with self._condition:
+            _slot, _earlier, pairs, state = self._wait_step(batch, token, ready, deadline)
+            if state is True:
+                return
+            notice = describe(pairs)
+        if notice:
+            on_wait(*notice)
 
     def _wait(self, batch, token, ready):
         deadline = time.monotonic() + MAX_WAIT_SECONDS
-        for _ in range(int(MAX_WAIT_SECONDS / WAIT_INTERVAL) + 2):
-            if token.is_cancelled or batch not in self._slots:
-                raise ApiCancelled('Coordination cancelled')
-            slot = self._slots[batch]
-            earlier = self._earlier(batch, slot.book)
-            if ready(earlier):
-                return slot, earlier
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            self._condition.wait(min(remaining, WAIT_INTERVAL))
-        raise TimeoutError(f'Coordination timed out for batch {batch}')
+        return self._wait_locked(batch, token, ready, deadline)
 
-    def publish(self, batch, entries, items, historical, token):
+    def publish(self, batch, entries, items, historical, token, on_wait=None):
         own = proposals(items, entries, batch)
         text = source_text(entries)
         history = set(historical or {})
         with self._condition:
-            slot, earlier = self._wait(batch, token, lambda old: all(s.published for s in old))
+            if token.is_cancelled or batch not in self._slots:
+                raise ApiCancelled('Coordination cancelled')
+            book = self._slots[batch].book
+        pre_established = permanent(book)
+        deadline = time.monotonic() + MAX_WAIT_SECONDS
+
+        def publish_ready(old):
+            return all(s.published for s in old)
+
+        def describe_publish(pairs):
+            waiting = tuple(bid for bid, other in pairs if not other.published)
+            return ('publish', waiting, ()) if waiting else None
+
+        self._notify_if_waiting(batch, token, publish_ready, describe_publish, on_wait, deadline)
+        with self._condition:
+            slot, earlier = self._wait_locked(batch, token, publish_ready, deadline)
             inherited = {}
             for other in earlier:
                 for key, choice in other.choices.items():
                     if key in text:
                         inherited.setdefault(key, choice)
-            slot.historical = history
+            slot.historical = history - set(pre_established)
             # An unresolved historical rendering must never be published as a
             # fresh proposal merely because a later scout suggested one.
             for other in earlier:
                 for key in other.historical:
-                    if key in text:
+                    if key in text and key not in pre_established:
                         slot.historical.add(key)
             slot.choices = dict(inherited)
             for key, choice in own.items():
@@ -197,8 +236,27 @@ class Coordinator:
                     slot.choices.setdefault(key, choice)
             slot.published = True
             self._condition.notify_all()
-            self._wait(batch, token, lambda old: not any(
-                any(key in text for key in s.historical) for s in old))
+
+        def historical_ready(old):
+            return not any(
+                key in text and key not in pre_established
+                for other in old
+                for key in other.historical
+            )
+
+        def describe_historical(pairs):
+            batches = []
+            terms = set()
+            for bid, other in pairs:
+                matched = [key for key in other.historical if key in text and key not in pre_established]
+                if matched:
+                    batches.append(bid)
+                    terms.update(matched)
+            return ('historical', tuple(batches), tuple(sorted(terms))) if batches else None
+
+        self._notify_if_waiting(batch, token, historical_ready, describe_historical, on_wait, deadline)
+        with self._condition:
+            slot, _ = self._wait_locked(batch, token, historical_ready, deadline)
             choices = dict(slot.choices)
             unresolved = set(slot.historical)
             book = slot.book

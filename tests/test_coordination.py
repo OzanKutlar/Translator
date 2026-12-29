@@ -164,6 +164,49 @@ class CoordinationTests(unittest.TestCase):
         with open(path, encoding='utf-8') as stream:
             self.assertEqual(stream.read(), 'broken')
 
+    def test_on_wait_reports_publish_and_historical_waits(self): 
+        self.register(1)
+        self.register(2)
+        notices = []
+        publish_notified = threading.Event()
+        historical_notified = threading.Event()
+
+        def on_wait(reason, batches, terms):
+            notices.append((reason, batches, terms))
+            if reason == 'publish':
+                publish_notified.set()
+            elif reason == 'historical':
+                historical_notified.set()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                self.co.publish, 2, [page(2)], [proposal('Another Guess')], {}, CancelToken(), on_wait
+            )
+            self.assertTrue(publish_notified.wait(2))
+            self.co.publish(1, [page(1)], [proposal('Wrong Guess')], {'血魔印': 1}, CancelToken())
+            self.assertTrue(historical_notified.wait(2))
+            glossary.add_user_term(self.book, '血魔印', 'Recovered Name')
+            self.co.release(1)
+            self.assertEqual(future.result(timeout=3)['血魔印'].english, 'Recovered Name')
+        self.assertEqual(notices, [
+            ('publish', (1,), ()),
+            ('historical', (1,), ('血魔印',)),
+        ])
+
+    def test_pre_established_term_does_not_block_in_historical_wait(self):
+        self.register(1)
+        self.register(2)
+        notices = []
+        self.co.publish(1, [page(1)], [proposal('Wrong Guess')], {'血魔印': 1}, CancelToken())
+        ok, _ = glossary.add_user_term(self.book, '血魔印', 'Locked Seal')
+        self.assertTrue(ok)
+        result = self.co.publish(
+            2, [page(2)], [proposal('Another Guess')], {}, CancelToken(),
+            lambda reason, batches, terms: notices.append((reason, batches, terms)),
+        )
+        self.assertEqual(result['血魔印'].english, 'Locked Seal')
+        self.assertEqual(notices, [])
+
 
 if __name__ == '__main__':
     unittest.main()

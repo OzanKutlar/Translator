@@ -1260,7 +1260,13 @@ class Pipeline:
             self.counters['continuity_hints'] += len(hints)
         if rejected:
             con.dim(f'Batch #{batch_id}: ignored {rejected} unsupported character observation(s)')
-        choices = self.coordinator.publish(batch_id, entries, scout.candidates, scout.lookup.first_seen, token)
+
+        def on_wait(reason, batches, terms):
+            self._wait_notice(batch_id, reason, batches, terms)
+
+        choices = self.coordinator.publish(
+            batch_id, entries, scout.candidates, scout.lookup.first_seen, token, on_wait=on_wait
+        )
         shared = sum(1 for choice in choices.values() if choice.batch and choice.batch != batch_id)
         reserved = sum(1 for choice in choices.values() if choice.batch == batch_id)
         blocks = [coordination.render(choices), self.continuity_store.context(book, batch_id, entries)]
@@ -1274,6 +1280,27 @@ class Pipeline:
             self.counters['shared_decisions'] += shared
         if shared or reserved:
             con.dim(f'Batch #{batch_id}: {reserved} provisional decisions · {shared} reused from other batches')
+
+    def _wait_notice(self, batch_id: int, reason: str, batches: tuple, terms: tuple) -> None:
+        if not batches:
+            return
+        ids = ", ".join(f"#{bid}" for bid in batches)
+        if reason == "publish":
+            stage = f"waiting for {ids} scout"
+            message = f"Batch #{batch_id}: waiting for {ids} to finish term query before sending"
+        else:
+            shown = ", ".join(terms[:MAX_LISTED_NAMES])
+            more = f", … ({len(terms) - MAX_LISTED_NAMES} more)" if len(terms) > MAX_LISTED_NAMES else ""
+            stage = f"waiting for {ids} ({shown})"
+            message = (
+                f"Batch #{batch_id}: waiting for {ids} to finish before sending "
+                f"(shared prior-usage term(s): {shown}{more})"
+            )
+        with self.lock:
+            info = self._active.get(batch_id)
+            if info is not None:
+                info["stage"] = stage
+        con.dim(escape(message))
 
     def _spool_batch(self, batch_id: int, pages: list[str]) -> None:
         """Back up the batch's pages to _raw/ before any API call."""
